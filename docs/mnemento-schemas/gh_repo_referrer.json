@@ -1,0 +1,18 @@
+{
+  "name": "gh_repo_referrer",
+  "version": 1,
+  "kind": "series",
+  "description": "Top referring sites of one GitHub repository, as GitHub reports them on the snapshot day: the totals over the previous 14 days (GitHub gives no per-day split). One point per repository, referrer and snapshot day; only the top 10 referrers are listed by GitHub. Do not add up consecutive snapshots: their 14-day windows overlap.",
+  "keywords": ["유입", "유입 경로", "리퍼러", "어디서 왔", "referrer", "referring site", "traffic source"],
+  "series_key": ["repo", "referrer"],
+  "time_field": "snapshot_on",
+  "granularity": "day",
+  "measures": ["count_14d", "uniques_14d"],
+  "fields": {
+    "repo": {"type": "string", "description": "Repository as owner/name, e.g. reddol18/moni_token.", "indexed": true},
+    "referrer": {"type": "string", "description": "Referring site as GitHub names it, e.g. github.com, Google, news.ycombinator.com."},
+    "snapshot_on": {"type": "string", "format": "date", "description": "Local day the snapshot was taken."},
+    "count_14d": {"type": "integer", "description": "Views from this referrer over the 14 days before the snapshot."},
+    "uniques_14d": {"type": "integer", "description": "Unique visitors from this referrer over the 14 days before the snapshot."}
+  }
+}

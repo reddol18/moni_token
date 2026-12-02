@@ -105,10 +105,48 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("cloud", help="AWS cost in the status line (opt-in, free APIs only; ADR-0008): "
                                      "`check` makes at most 3 free calls, `status` makes none")
     p.add_argument("action", choices=["check", "status"])
+    p = sub.add_parser("gh-traffic", help="GitHub repo traffic into Mnemento, once a day (opt-in, read-only gh calls; "
+                                          "ADR-0010): `check` writes nothing, `collect` writes one run, `status` calls "
+                                          "nothing")
+    p.add_argument("action", choices=["check", "collect", "status", "install-task", "uninstall-task"])
+    p.add_argument("--dry-run", action="store_true", help="collect: fetch and print the rows, write nothing")
+    p.add_argument("--at", default="09:00", help="install-task: daily start time HH:MM (local)")
+    p.add_argument("--no-battery", action="store_true", help="install-task: don't run while on battery")
+    p = sub.add_parser("open", help="open a local page (map, usage, accuracy); starts the map server if needed")
+    p.add_argument("page", choices=["map", "usage", "accuracy", "github"])
+    p.add_argument("--port", type=int, default=4990)
+    p.add_argument("--no-browser", action="store_true", help="print the URL only")
+    p = sub.add_parser("setup", help="plugin setup (ADR-0009): status line in ~/.claude/settings.json, or the "
+                                     "scheduled tasks, run from a stable copy in ~/.moni_token/venv")
+    p.add_argument("what", choices=["statusline", "task", "env"])
+    p.add_argument("--source", type=Path, help="folder to install from (default: the folder this code runs from)")
+    p.add_argument("--dry-run", action="store_true", help="statusline: show the change, write nothing")
+    p.add_argument("--replace", action="store_true", help="statusline: replace another command instead of wrapping it")
+    p.add_argument("--remove", action="store_true", help="statusline: undo (unwrap); task: remove both tasks")
+    p.add_argument("--settings", type=Path, help="statusline: settings.json to edit (default ~/.claude/settings.json)")
+    p.add_argument("--interval", type=int, default=2, help="task: minutes")
+    p.add_argument("--no-battery", action="store_true")
+    p.add_argument("--map", action="store_true", help="task: also start the agent map server at logon")
+    p.add_argument("--map-port", type=int, default=4990)
     a = ap.parse_args(argv)
+
+    if a.cmd == "open":
+        from .plugin import main_open
+        return main_open(a.page, a.port, not a.no_browser)
+    if a.cmd == "setup":
+        from . import plugin
+        if a.what == "statusline":
+            return plugin.main_statusline(a.dry_run, a.replace, a.remove, a.settings, a.source)
+        if a.what == "task":
+            return plugin.main_task(a.interval, not a.no_battery, a.map_port if a.map else None, a.remove, a.source)
+        ok, msg = plugin.ensure_env(a.source)
+        print(msg)
+        return 0 if ok else 1
 
     if a.cmd == "cloud":
         return cloud_main(a.action, resolve_lang(a.lang))
+    if a.cmd == "gh-traffic":
+        return gh_traffic_main(a)
     if a.cmd == "map":
         from .mapserver import serve
         serve(a.db or config.db_path(), a.projects or config.claude_projects_dir(), a.port, a.interval,
@@ -315,6 +353,59 @@ def cloud_main(action: str, lang: str) -> int:
                              else t("p.c.hint.Error", lang, code=s["code"])))
     print(t("cli.cloud.result_ok" if r["ok"] else "cli.cloud.result_fail", lang))
     return 0 if r["ok"] else 1
+
+
+def gh_traffic_main(a) -> int:
+    """issue #19. Prints codes, never gh's or Mnemento's own error text."""
+    from . import gh_traffic as g
+    from .settings import load_gh_traffic_params
+    p = load_gh_traffic_params()
+    if a.action in ("install-task", "uninstall-task"):
+        import re
+        from .task import main_gh_task
+        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", a.at):
+            print("--at must be HH:MM")
+            return 2
+        return main_gh_task(a.at, not a.no_battery, remove=a.action == "uninstall-task")
+    if a.action == "status":
+        print(f"gh-traffic: {'on' if p.enabled else 'off'}")
+        print(g.status_line(g.load_state()))
+        return 0
+    if a.action == "check":
+        r = g.check(p)
+        for s in r["steps"]:
+            mark = "OK  " if s["ok"] else ("--  " if s["id"] == "enabled" else "FAIL")
+            v = s.get("value")
+            if s["id"] == "repos" and isinstance(v, list):
+                v = f"{len(v)}: " + ", ".join(v)
+            elif s["id"] == "types" and isinstance(v, dict):
+                v = ", ".join(f"{k} {x}" for k, x in v.items())
+            print(f"{mark} {s['id']}" + (f": {v}" if v else "") + (f"  [{s['code']}]" if s["code"] else ""))
+        print(f"gh calls made: {r['calls']} (nothing written)")
+        print("check passed" if r["ok"] else "check failed: fix the FAIL lines (see README, GitHub traffic)")
+        return 0 if r["ok"] else 1
+    r = g.collect(p, now_ms(), dry_run=a.dry_run)
+    if a.dry_run and r.get("ok"):
+        for typ, rows in r["rows"].items():
+            print(f"== {typ}: {len(rows)} rows")
+            for row in rows:
+                print("  " + json.dumps(row, ensure_ascii=False))
+        for repo, code in (r.get("repo_errors") or {}).items():
+            print(f"  skipped {repo}: {code}")
+        print(f"dry run: {r['repos']} repos, {r['calls']} gh calls, nothing written")
+        return 0
+    if r.get("code") == "Disabled":
+        print("gh-traffic is off ([gh_traffic] enabled = false); nothing ran")
+        return 0
+    if not r.get("ok"):
+        print(f"gh-traffic skipped: {r.get('code')}" + (f" {r['detail']}" if r.get("detail") else "")
+              + f" ({r.get('calls', 0)} gh calls)")
+        return 1
+    for x in r.get("result") or []:
+        print(f"  {x['type']}: inserted {x['inserted']}, updated {x['updated']}, unchanged {x['unchanged']}"
+              + (f"  (batch {x['batch_id']})" if x.get("batch_id") else ""))
+    print(g.status_line(g.load_state()))
+    return 0
 
 
 def print_analysis(an, lang: str = "ko") -> None:

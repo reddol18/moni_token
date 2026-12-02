@@ -146,6 +146,12 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
                 finally:
                     con.close()
                 return self._send(200, accpage.render(data, lg).encode("utf-8"), "text/html; charset=utf-8")
+            if u.path == "/github":   # issue #19: read-only from Mnemento; an "off" note while disabled
+                from datetime import date
+                from . import ghpage
+                from .settings import load_gh_traffic_params
+                html = ghpage.render(ghpage.build(load_gh_traffic_params(), date.today()), lg)
+                return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
             if u.path == "/api/state":
                 con = connect(db)
                 try:

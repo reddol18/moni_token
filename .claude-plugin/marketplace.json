@@ -1,0 +1,12 @@
+{
+  "name": "moni-token",
+  "owner": { "name": "reddol18" },
+  "description": "moni_token: a zero-token, local-only usage monitor for Claude Code.",
+  "plugins": [
+    {
+      "name": "moni-token",
+      "source": "./",
+      "description": "Explains why your Claude Code limit % jumped and shows where your agents are working, from local logs only. No LLM calls, nothing sent over the network."
+    }
+  ]
+}

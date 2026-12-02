@@ -1,0 +1,444 @@
+"""GitHub repo traffic into Mnemento (issue #19, ADR-0010). Opt-in: off by default, and while off `collect` starts no
+process at all.
+
+GitHub keeps traffic for 14 days only. Once a day this reads, for each of the owner's public repos, the views, clones,
+top referrers, top paths and the star/fork/watcher counts, and writes them into Mnemento as series points, so the
+history outlives the 14-day window. Re-fetched days update the same point instead of adding one.
+
+Only these `gh` calls may ever run (`guard`), all read-only GETs through the owner's existing `gh` login:
+  - `gh repo list --visibility public --source --no-archived --json nameWithOwner --limit N`
+  - `gh api repos/{owner}/{name}`
+  - `gh api repos/{owner}/{name}/traffic/{views|clones|popular/referrers|popular/paths}`
+No method, field, header or query flag can be added: `gh api` with anything but the path is refused. moni_token stores
+no token and sends no local data. gh's own error text is never kept: only a code (`NotLoggedIn`, `Forbidden`, ...).
+
+Writing goes through Mnemento's deterministic series API (`mnemento.series.ingest`, ADR-0016 of Mnemento), never an
+LLM path. Mnemento has its own dependencies, so moni_token (which has none) runs it in Mnemento's own interpreter:
+`mnemento_writer.py` is fed the rows on stdin. One Mnemento batch per series type and run (Mnemento's batches are per
+type); the run's batch ids are kept in ~/.moni_token/gh_traffic.json so the run can be undone with `revert_batch`.
+"""
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import config
+from .settings import GhTrafficParams, load_gh_traffic_params, repo_name_ok
+
+TYPES = ("gh_repo_traffic", "gh_repo_referrer", "gh_repo_path", "gh_repo_stats")
+TRAFFIC = ("views", "clones", "popular/referrers", "popular/paths")
+API_RX = re.compile(r"repos/([^/]+/[^/]+?)(?:/traffic/(views|clones|popular/referrers|popular/paths))?")
+LIST_FLAGS = {"--source": None, "--no-archived": None, "--visibility": re.compile(r"public"),
+              "--json": re.compile(r"nameWithOwner"), "--limit": re.compile(r"[1-9][0-9]{0,2}")}
+TIMEOUT_S = 30
+WRITER_TIMEOUT_S = 120
+WRITER = Path(__file__).with_name("mnemento_writer.py")
+ABORT = {"NotLoggedIn", "RateLimited", "NoNetwork", "GhNotFound", "Timeout"}   # the whole run is skipped
+
+
+class NotAllowed(Exception):
+    """A gh call outside the allowlist was attempted. A bug, never a user error."""
+
+
+class GhError(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def guard(args: list[str]) -> str:
+    """The only gate to `gh`. Returns "repo list" or "api"; raises NotAllowed for anything else."""
+    if not isinstance(args, list) or len(args) < 2 or not all(isinstance(a, str) for a in args):
+        raise NotAllowed("malformed")
+    if args[:2] == ["repo", "list"]:
+        rest, seen = args[2:], set()
+        i = 0
+        while i < len(rest):
+            flag = rest[i]
+            if flag not in LIST_FLAGS or flag in seen:
+                raise NotAllowed(f"repo list {flag}")
+            seen.add(flag)
+            rx = LIST_FLAGS[flag]
+            if rx is not None:
+                if i + 1 >= len(rest) or not rx.fullmatch(rest[i + 1]):
+                    raise NotAllowed(f"repo list {flag}")
+                i += 1
+            i += 1
+        if "--visibility" not in seen:   # never private repos (out of scope)
+            raise NotAllowed("repo list without --visibility public")
+        return "repo list"
+    if len(args) == 2 and args[0] == "api":
+        m = API_RX.fullmatch(args[1])
+        if m and repo_name_ok(m.group(1)):
+            return "api"
+    raise NotAllowed(" ".join(args[:2]))
+
+
+# --- finding gh (no process is started) --------------------------------------------------------------------------
+
+def gh_name_ok(p: Path) -> bool:
+    return p.name.lower() in ("gh.exe", "gh")
+
+
+def resolve_gh(gh_path: str = "") -> str | None:
+    if gh_path:
+        p = Path(gh_path)
+        return str(p) if p.is_file() and gh_name_ok(p) else None
+    w = shutil.which("gh")
+    if w and gh_name_ok(Path(w)):
+        return w
+    cands = []
+    if sys.platform == "win32":
+        for var in ("ProgramFiles", "ProgramW6432", "LOCALAPPDATA"):
+            if os.environ.get(var):
+                base = Path(os.environ[var])
+                cands += [base / "GitHub CLI" / "gh.exe", base / "Programs" / "GitHub CLI" / "gh.exe"]
+    else:
+        cands = [Path(p) for p in ("/usr/local/bin/gh", "/opt/homebrew/bin/gh", "/usr/bin/gh")]
+    return next((str(c) for c in cands if c.is_file()), None)
+
+
+# --- calling it ---------------------------------------------------------------------------------------------------
+
+def error_code(stderr) -> str:
+    """Only a code survives; gh's message is never stored or printed."""
+    s = (stderr.decode("utf-8", "replace") if isinstance(stderr, bytes) else str(stderr or "")).lower()
+    if "gh auth login" in s or "not logged in" in s or "http 401" in s or "bad credentials" in s:
+        return "NotLoggedIn"
+    if "rate limit" in s or "http 429" in s:
+        return "RateLimited"
+    if "http 403" in s or "must have push access" in s:
+        return "Forbidden"
+    if "http 404" in s or "could not resolve to a repository" in s:
+        return "NotFound"
+    if "error connecting" in s or "no such host" in s or "dial tcp" in s or "connection refused" in s:
+        return "NoNetwork"
+    return "Error"
+
+
+def _default_run(cmd, **kw):
+    return subprocess.run(cmd, **kw)
+
+
+class Gh:
+    """`exe` is the command prefix: [gh.exe] in use, a fake in tests. `calls` counts the processes started."""
+
+    def __init__(self, exe: list[str], run=None):
+        self.exe, self.run, self.calls = list(exe), run or _default_run, 0
+
+    def call(self, args: list[str]):
+        guard(args)
+        self.calls += 1
+        env = {**os.environ, "GH_PAGER": "", "PAGER": "", "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1",
+               "GH_SPINNER_DISABLED": "1", "NO_COLOR": "1", "CLICOLOR": "0"}
+        try:
+            r = self.run([*self.exe, *args], capture_output=True, timeout=TIMEOUT_S, env=env, stdin=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except subprocess.TimeoutExpired:
+            raise GhError("Timeout") from None
+        except OSError:
+            raise GhError("GhNotFound") from None
+        if r.returncode != 0:
+            raise GhError(error_code(r.stderr))
+        try:
+            return json.loads(r.stdout or b"null")
+        except ValueError:
+            raise GhError("BadOutput") from None
+
+
+def list_repos(gh: Gh, p: GhTrafficParams) -> list[str]:
+    """The owner's public, non-fork, non-archived repos, minus `exclude`, plus `repos`; at most `max_repos`."""
+    d = gh.call(["repo", "list", "--visibility", "public", "--source", "--no-archived", "--json", "nameWithOwner",
+                 "--limit", str(min(p.max_repos, 999))])
+    if not isinstance(d, list):
+        raise GhError("BadOutput")
+    names = [x.get("nameWithOwner") for x in d if isinstance(x, dict)]
+    return pick_repos([n for n in names if repo_name_ok(n)], p)
+
+
+def pick_repos(listed: list[str], p: GhTrafficParams) -> list[str]:
+    ex = {e.lower() for e in p.exclude}
+    keep = [r for r in listed if r.lower() not in ex and r.split("/")[1].lower() not in ex]
+    return sorted(dict.fromkeys([*keep, *p.repos]), key=str.lower)[:p.max_repos]
+
+
+def fetch_repo(gh: Gh, repo: str) -> dict:
+    """The five read calls for one repo. Raises GhError on the first failure."""
+    out = {"repo": gh.call(["api", f"repos/{repo}"])}
+    for t in TRAFFIC:
+        out[t] = gh.call(["api", f"repos/{repo}/traffic/{t}"])
+    return out
+
+
+# --- responses -> Mnemento rows (pure) ----------------------------------------------------------------------------
+
+def _n(v) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10 ** 12 else None
+
+
+def _day(ts) -> str | None:
+    """GitHub aligns traffic timestamps to UTC midnight: the UTC calendar date is the day."""
+    if not isinstance(ts, str):
+        return None
+    try:
+        d = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%d")
+
+
+def traffic_rows(repo: str, views, clones) -> list[dict]:
+    """One row per day seen in views or clones. Both cover the same 14-day window, so a day missing from one list
+    had 0 there."""
+    days: dict[str, dict] = {}
+    for data, key, count, uniq in ((views, "views", "views", "view_uniques"),
+                                   (clones, "clones", "clones", "clone_uniques")):
+        for it in (data or {}).get(key) or [] if isinstance(data, dict) else []:
+            if not isinstance(it, dict):
+                continue
+            day, c, u = _day(it.get("timestamp")), _n(it.get("count")), _n(it.get("uniques"))
+            if day and c is not None and u is not None:
+                row = days.setdefault(day, dict(repo=repo, day=day, views=0, view_uniques=0, clones=0,
+                                                clone_uniques=0))
+                row[count], row[uniq] = c, u
+    return [days[k] for k in sorted(days)]
+
+
+def popular_rows(repo: str, data, field: str, on: str, max_len: int) -> list[dict]:
+    out, seen = [], set()
+    for it in data if isinstance(data, list) else []:
+        if not isinstance(it, dict):
+            continue
+        name, c, u = it.get(field), _n(it.get("count")), _n(it.get("uniques"))
+        if isinstance(name, str) and 0 < len(name) <= max_len and c is not None and u is not None and name not in seen:
+            seen.add(name)
+            out.append({"repo": repo, field: name, "snapshot_on": on, "count_14d": c, "uniques_14d": u})
+    return out
+
+
+def stats_row(repo: str, data, on: str) -> list[dict]:
+    if not isinstance(data, dict):
+        return []
+    # `watchers_count` is the star count (a GitHub API legacy); people watching the repo are `subscribers_count`
+    vals = dict(stars=_n(data.get("stargazers_count")), forks=_n(data.get("forks_count")),
+                watchers=_n(data.get("subscribers_count")), open_issues=_n(data.get("open_issues_count")))
+    if all(v is None for v in vals.values()):
+        return []
+    return [{"repo": repo, "snapshot_on": on, **{k: v for k, v in vals.items() if v is not None}}]
+
+
+def rows_for(repo: str, raw: dict, on: str) -> dict[str, list[dict]]:
+    return {"gh_repo_traffic": traffic_rows(repo, raw.get("views"), raw.get("clones")),
+            "gh_repo_referrer": popular_rows(repo, raw.get("popular/referrers"), "referrer", on, 200),
+            "gh_repo_path": popular_rows(repo, raw.get("popular/paths"), "path", on, 400),
+            "gh_repo_stats": stats_row(repo, raw.get("repo"), on)}
+
+
+def local_day(now_ms: int) -> str:
+    return datetime.fromtimestamp(now_ms / 1000).strftime("%Y-%m-%d")
+
+
+# --- Mnemento -----------------------------------------------------------------------------------------------------
+
+def resolve_db(p: GhTrafficParams) -> str:
+    return p.mnemento_db or os.environ.get("MNEMENTO_DB", "")
+
+
+def resolve_mnemento_python(p: GhTrafficParams) -> str | None:
+    """mnemento_python, else mnemento_dir/.venv, else this interpreter if Mnemento is installed in it."""
+    if p.mnemento_python:
+        return p.mnemento_python if Path(p.mnemento_python).is_file() else None
+    if p.mnemento_dir:
+        for rel in (("Scripts", "python.exe"), ("bin", "python")):
+            c = Path(p.mnemento_dir, ".venv", *rel)
+            if c.is_file():
+                return str(c)
+        return None
+    import importlib.util
+    return sys.executable if importlib.util.find_spec("mnemento") else None
+
+
+def registered_types(db: str) -> dict[str, str]:
+    """Read-only look at the Mnemento DB: for each of our types "ok", "missing" or "not_series". Opens the file in
+    SQLite read-only mode, so nothing (not even a migration) is written."""
+    uri = Path(db).resolve().as_uri() + "?mode=ro"
+    con = sqlite3.connect(uri, uri=True)
+    try:
+        rows = con.execute("SELECT name, definition FROM schemas WHERE name IN (%s) ORDER BY version"
+                           % ",".join("?" * len(TYPES)), TYPES).fetchall()
+    finally:
+        con.close()
+    latest = {n: d for n, d in rows}
+    out = {}
+    for t in TYPES:
+        if t not in latest:
+            out[t] = "missing"
+            continue
+        try:
+            out[t] = "ok" if json.loads(latest[t]).get("kind") == "series" else "not_series"
+        except ValueError:
+            out[t] = "not_series"
+    return out
+
+
+def run_writer(python: str, payload: dict, run=None) -> dict:
+    """Mnemento's own interpreter, isolated (-I: no PYTHON* env, no script folder on sys.path), rows on stdin."""
+    run = run or _default_run
+    try:
+        r = run([python, "-I", "-X", "utf8", str(WRITER)], input=json.dumps(payload).encode("utf-8"),
+                capture_output=True, timeout=WRITER_TIMEOUT_S, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        return dict(ok=False, code="WriterTimeout")
+    except OSError:
+        return dict(ok=False, code="MnementoNotInstalled")
+    try:
+        out = json.loads((r.stdout or b"").decode("utf-8").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return dict(ok=False, code="MnementoNotInstalled" if b"No module named" in (r.stderr or b"") else "WriterError")
+    return out if isinstance(out, dict) else dict(ok=False, code="WriterError")
+
+
+# --- state --------------------------------------------------------------------------------------------------------
+
+def state_path() -> Path:
+    return config.data_dir() / "gh_traffic.json"
+
+
+def load_state() -> dict:
+    try:
+        st = json.loads(state_path().read_text(encoding="utf-8"))
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(st: dict) -> None:
+    p = state_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st), encoding="utf-8")
+    tmp.replace(p)
+
+
+def status_line(st: dict) -> str:
+    """The one-line status of the last run."""
+    last = st.get("last")
+    if not isinstance(last, dict):
+        return "gh-traffic: never run"
+    when = datetime.fromtimestamp(last.get("at_ms", 0) / 1000).strftime("%Y-%m-%d %H:%M")
+    if not last.get("ok"):
+        return f"gh-traffic {when}: skipped ({last.get('code')}), {last.get('calls', 0)} gh calls"
+    res = last.get("result") or []
+    tot = {k: sum(r.get(k, 0) for r in res) for k in ("inserted", "updated", "unchanged")}
+    errs = last.get("repo_errors") or {}
+    return (f"gh-traffic {when}: {last.get('repos', 0)} repos, {last.get('calls', 0)} gh calls, "
+            f"inserted {tot['inserted']}, updated {tot['updated']}, unchanged {tot['unchanged']}"
+            + (f", {len(errs)} repo(s) failed" if errs else ""))
+
+
+# --- the two commands -----------------------------------------------------------------------------------------------
+
+def check(p: GhTrafficParams, exe: list[str] | None = None, run=None) -> dict:
+    """`moni-token gh-traffic check`: gh found, logged in (one `gh repo list`), the repo list, the target Mnemento DB
+    and whether the four series types are registered there. Writes nothing (the DB is opened read-only)."""
+    steps = []
+    path = resolve_gh(p.gh_path) if exe is None else " ".join(exe)
+    steps.append(dict(id="gh", ok=path is not None, code=None if path else "GhNotFound", value=path))
+    gh, repos = Gh(exe or [path or "gh"], run), []
+    if path:
+        try:
+            repos = list_repos(gh, p)
+            steps.append(dict(id="login", ok=True, code=None))
+            steps.append(dict(id="repos", ok=bool(repos), code=None if repos else "NoRepos", value=repos))
+        except GhError as e:
+            steps += [dict(id="login", ok=False, code=e.code), dict(id="repos", ok=False, code="Skipped")]
+    else:
+        steps += [dict(id="login", ok=False, code="Skipped"), dict(id="repos", ok=False, code="Skipped")]
+    db = resolve_db(p)
+    if not db:
+        steps.append(dict(id="db", ok=False, code="NoDb", value=None))
+    elif not Path(db).is_file():
+        steps.append(dict(id="db", ok=False, code="DbNotFound", value=db))
+    else:
+        steps.append(dict(id="db", ok=True, code=None, value=db))
+        try:
+            types = registered_types(db)
+            steps.append(dict(id="types", ok=all(v == "ok" for v in types.values()),
+                              code=None if all(v == "ok" for v in types.values()) else "NotRegistered", value=types))
+        except sqlite3.Error:
+            steps.append(dict(id="types", ok=False, code="DbUnreadable", value=None))
+    mp = resolve_mnemento_python(p)
+    steps.append(dict(id="mnemento", ok=mp is not None, code=None if mp else "MnementoNotInstalled", value=mp))
+    steps.append(dict(id="enabled", ok=p.enabled, code=None if p.enabled else "Disabled"))
+    ok = all(s["ok"] for s in steps if s["id"] != "enabled")
+    return dict(ok=ok, steps=steps, calls=gh.calls, repos=repos)
+
+
+def collect(p: GhTrafficParams | None = None, now_ms: int = 0, dry_run: bool = False, exe: list[str] | None = None,
+            run=None, writer_run=None) -> dict:
+    """One daily run. Disabled (and not a dry run): returns at once and starts no process. A dry run fetches and
+    converts but writes nothing (no Mnemento, no state file)."""
+    p = p or load_gh_traffic_params()
+    if not p.enabled and not dry_run:
+        return dict(ok=False, code="Disabled", calls=0)
+    res = _collect(p, now_ms, dry_run, exe, run, writer_run)
+    if not dry_run:
+        st = load_state()
+        st["last"] = {k: v for k, v in res.items() if k != "rows"}
+        st["last"]["at_ms"] = now_ms
+        if res.get("ok") and any(r.get("batch_id") for r in res.get("result") or []):
+            st["last_batches"] = [r["batch_id"] for r in res["result"] if r.get("batch_id")]
+        save_state(st)
+    return res
+
+
+def _collect(p, now_ms, dry_run, exe, run, writer_run) -> dict:
+    db, python = resolve_db(p), None
+    if not dry_run:   # fail before calling GitHub when the write cannot happen
+        if not db:
+            return dict(ok=False, code="NoDb", calls=0)
+        if not Path(db).is_file():
+            return dict(ok=False, code="DbNotFound", calls=0)
+        python = resolve_mnemento_python(p)
+        if python is None:
+            return dict(ok=False, code="MnementoNotInstalled", calls=0)
+    path = resolve_gh(p.gh_path) if exe is None else "x"
+    if path is None:
+        return dict(ok=False, code="GhNotFound", calls=0)
+    gh = Gh(exe or [path], run)
+    on = local_day(now_ms)
+    rows: dict[str, list[dict]] = {t: [] for t in TYPES}
+    errors: dict[str, str] = {}
+    try:
+        repos = list_repos(gh, p)
+        for repo in repos:
+            try:
+                raw = fetch_repo(gh, repo)
+            except GhError as e:
+                if e.code in ABORT:
+                    raise
+                errors[repo] = e.code       # e.g. Forbidden: no push access to a repo added in settings
+                continue
+            for t, rs in rows_for(repo, raw, on).items():
+                rows[t] += rs
+    except GhError as e:
+        return dict(ok=False, code=e.code, calls=gh.calls)
+    base = dict(repos=len(repos), calls=gh.calls, repo_errors=errors, counts={t: len(v) for t, v in rows.items()})
+    if dry_run:
+        return dict(ok=True, dry_run=True, rows=rows, **base)
+    payload = dict(mode="write", db=db, by="moni_token gh-traffic",
+                   source=f"GitHub traffic API via gh ({on})",
+                   batches=[dict(type=t, rows=rows[t]) for t in TYPES if rows[t]])
+    if not payload["batches"]:
+        return dict(ok=True, result=[], **base)
+    out = run_writer(python, payload, writer_run)
+    if not out.get("ok"):
+        return dict(ok=False, code=out.get("code") or "WriterError", detail=out.get("detail"), **base)
+    return dict(ok=True, result=out.get("results") or [], **base)

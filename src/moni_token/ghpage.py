@@ -1,0 +1,180 @@
+"""The GitHub traffic page (issue #19, ADR-0010), served by the map server at /github. Never in the status line.
+
+It reads the series back from the Mnemento SQLite file in read-only mode (`?mode=ro`: not even a migration can be
+written) with the standard library, so the page works without Mnemento's Python package. Templates only, no LLM.
+While the feature is off the page is a short "off - how to enable" note and the top bar has no link to it.
+"""
+import json
+import sqlite3
+from datetime import date, timedelta
+from html import escape
+from pathlib import Path
+
+from .gh_traffic import TYPES, load_state, resolve_db, resolve_mnemento_python, status_line
+from .i18n import t
+from .settings import GhTrafficParams
+from .ui import head, shell_html
+
+DAYS = 30
+
+CSS = r"""
+main{max-width:1280px;margin:0 auto;padding:18px 16px 64px}
+h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:28px 0 10px}.sub{color:var(--text-secondary);margin:0 0 16px}
+.k{color:var(--text-secondary);font-size:12px}.card{background:var(--surface-1);border:1px solid var(--border);
+border-radius:10px;padding:16px;margin-top:8px;min-width:0}.note{border-left:3px solid var(--warn)}
+.repo h2{display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}.stats{display:flex;gap:18px;flex-wrap:wrap;margin:4px 0 10px}
+.stats b{font-size:18px}.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
+.lg{display:flex;gap:14px;color:var(--text-secondary);font-size:12px}.lg i{display:inline-block;width:10px;height:10px;
+margin-right:4px;vertical-align:-1px}.empty{color:var(--muted)}svg{display:block;max-width:100%}pre{white-space:pre-wrap}
+"""
+
+
+def _ro(db: str) -> sqlite3.Connection:
+    return sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def build(p: GhTrafficParams, today: date, days: int = DAYS) -> dict:
+    """What the page shows. `state`: off | no_db | db_not_found | unreadable | not_registered | ok."""
+    out = dict(enabled=p.enabled, state="off", repos=[], missing=[], mnemento=resolve_mnemento_python(p) is not None,
+               last=status_line(load_state()), days=days, today=today.isoformat())
+    if not p.enabled:
+        return out
+    db = resolve_db(p)
+    if not db:
+        return {**out, "state": "no_db"}
+    if not Path(db).is_file():
+        return {**out, "state": "db_not_found"}
+    since = (today - timedelta(days=days - 1)).isoformat()
+    try:
+        con = _ro(db)
+        try:
+            have = {n for (n,) in con.execute("SELECT DISTINCT name FROM schemas")}
+            out["missing"] = [x for x in TYPES if x not in have]
+            pts = {x: con.execute("SELECT key, t, doc FROM series_points WHERE type = ? AND t >= ? ORDER BY t",
+                                  (x, since if x == "gh_repo_traffic" else "0000")).fetchall()
+                   for x in TYPES if x in have}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {**out, "state": "unreadable"}
+    if out["missing"]:
+        out["state"] = "not_registered"
+    else:
+        out["state"] = "ok"
+    repos: dict[str, dict] = {}
+    rep = lambda name: repos.setdefault(name, dict(repo=name, days={}, stats=None, prev_stats=None, referrers=[],
+                                                   paths=[], snapshot=None))
+    for key, tt, doc in pts.get("gh_repo_traffic", []):
+        d = json.loads(doc)
+        rep(d.get("repo") or json.loads(key)[0])["days"][tt] = d
+    for key, tt, doc in pts.get("gh_repo_stats", []):   # ordered by t: the last one wins
+        d = json.loads(doc)
+        r = rep(d.get("repo") or json.loads(key)[0])
+        r["prev_stats"], r["stats"] = r["stats"], d
+    for typ, field in (("gh_repo_referrer", "referrers"), ("gh_repo_path", "paths")):
+        latest: dict[str, str] = {}
+        for key, tt, doc in pts.get(typ, []):
+            latest[json.loads(key)[0]] = tt
+        for key, tt, doc in pts.get(typ, []):
+            name = json.loads(key)[0]
+            if latest[name] == tt:
+                r = rep(name)
+                r[field].append(json.loads(doc))
+                r["snapshot"] = max(r["snapshot"] or tt, tt)
+    for r in repos.values():
+        for f in ("referrers", "paths"):
+            r[f].sort(key=lambda x: (-x.get("count_14d", 0), str(x)))
+        r["series"] = []
+        for i in range(days):
+            dd = (today - timedelta(days=days - 1 - i)).isoformat()
+            v = r["days"].get(dd)
+            r["series"].append(dict(day=dd, have=v is not None, **{m: (v or {}).get(m, 0) for m in
+                                                                   ("views", "view_uniques", "clones", "clone_uniques")}))
+        r["views"] = sum(x["views"] for x in r["series"])
+        r["clones"] = sum(x["clones"] for x in r["series"])
+        del r["days"]
+    out["repos"] = sorted(repos.values(), key=lambda r: (-r["views"], r["repo"].lower()))
+    return out
+
+
+def _bars(series: list[dict], lang: str) -> str:
+    """Daily views (s1) and clones (s2) as side-by-side bars. Days never collected are drawn as a dotted base."""
+    w, h, n = 640, 120, len(series)
+    mx = max([1, *(max(x["views"], x["clones"]) for x in series)])
+    bw = w / max(n, 1)
+    parts = []
+    for i, x in enumerate(series):
+        x0 = i * bw
+        tip = escape(t("p.g.tip", lang, day=x["day"], v=x["views"], vu=x["view_uniques"], c=x["clones"],
+                       cu=x["clone_uniques"]) if x["have"] else t("p.g.tip_none", lang, day=x["day"]))
+        if not x["have"]:
+            parts.append(f'<g><title>{tip}</title><line x1="{x0 + 1:.1f}" x2="{x0 + bw - 1:.1f}" y1="{h - 1}" '
+                         f'y2="{h - 1}" stroke="var(--muted)" stroke-dasharray="2 2"/></g>')
+            continue
+        vh, ch = x["views"] / mx * (h - 4), x["clones"] / mx * (h - 4)
+        parts.append(f'<g><title>{tip}</title><rect x="{x0 + 1:.1f}" y="{h - vh:.1f}" width="{bw / 2 - 1:.1f}" '
+                     f'height="{vh:.1f}" fill="var(--s1)"/><rect x="{x0 + bw / 2:.1f}" y="{h - ch:.1f}" '
+                     f'width="{bw / 2 - 1:.1f}" height="{ch:.1f}" fill="var(--s2)"/>'
+                     f'<rect x="{x0:.1f}" y="0" width="{bw:.1f}" height="{h}" fill="transparent"/></g>')
+    first, last = series[0]["day"], series[-1]["day"]
+    return (f'<svg viewBox="0 0 {w} {h + 16}" width="{w}" height="{h + 16}" role="img" '
+            f'aria-label="{escape(t("p.g.chart_aria", lang))}">{"".join(parts)}'
+            f'<text x="0" y="{h + 13}" font-size="11" fill="var(--muted)">{first}</text>'
+            f'<text x="{w}" y="{h + 13}" font-size="11" fill="var(--muted)" text-anchor="end">{last} '
+            f'(max {mx})</text></svg>')
+
+
+def _table(rows: list[dict], field: str, lang: str) -> str:
+    if not rows:
+        return f'<p class="empty">{escape(t("p.g.none", lang))}</p>'
+    body = "".join(f'<tr><td class="mono">{escape(str(r.get(field, "")))}</td><td class="n">{r.get("count_14d", 0)}</td>'
+                   f'<td class="n">{r.get("uniques_14d", 0)}</td></tr>' for r in rows[:10])
+    return (f'<table><thead><tr><th>{escape(t("p.g.c_" + field, lang))}</th><th class="n">{escape(t("p.g.c_count", lang))}'
+            f'</th><th class="n">{escape(t("p.g.c_uniques", lang))}</th></tr></thead><tbody>{body}</tbody></table>')
+
+
+def _stats(s: dict | None, prev: dict | None, lang: str) -> str:
+    if not s:
+        return ""
+    items = []
+    for k in ("stars", "forks", "watchers", "open_issues"):
+        if k not in s:
+            continue
+        d = s[k] - prev[k] if prev and k in prev else 0
+        delta = f' <span class="k">({"+" if d > 0 else ""}{d})</span>' if d else ""
+        items.append(f'<span><span class="k">{escape(t("p.g.s_" + k, lang))}</span> <b>{s[k]}</b>{delta}</span>')
+    return (f'<div class="stats">{"".join(items)}<span class="k">'
+            f'{escape(t("p.g.as_of", lang, day=s.get("snapshot_on", "")))}</span></div>')
+
+
+def render(data: dict, lang: str = "ko") -> str:
+    e = lambda k, **kw: escape(t(k, lang, **kw))
+    parts = [f'<h1>{e("p.g.h1")}</h1><p class="sub">{e("p.g.sub", days=data["days"])}</p>']
+    st = data["state"]
+    if st == "off":
+        parts.append(f'<div class="card note"><p><b>{e("p.g.off")}</b></p><p>{e("p.g.off_how")}</p>'
+                     f'<pre class="mono">[gh_traffic]\nenabled = true\nmnemento_db = "C:/Users/you/.mnemento/mnemento.db"\n'
+                     f'mnemento_dir = "C:/path/to/mnemento"</pre><p class="k">{e("p.g.off_more")}</p></div>')
+    elif st != "ok":
+        parts.append(f'<div class="card note"><p><b>{e("p.g.state." + st)}</b></p>'
+                     + (f'<p class="mono">{escape(", ".join(data["missing"]))}</p><p>{e("p.g.register_how")}</p>'
+                        if st == "not_registered" else "") + "</div>")
+    if data["enabled"] and not data["mnemento"]:
+        parts.append(f'<div class="card note"><p>{e("p.g.no_mnemento")}</p></div>')
+    if data["enabled"]:
+        parts.append(f'<p class="k">{escape(data["last"])}</p>')
+    if st in ("ok", "not_registered"):
+        if not data["repos"]:
+            parts.append(f'<div class="card"><p class="empty">{e("p.g.empty")}</p></div>')
+        for r in data["repos"]:
+            snap = f' <span class="k">{e("p.g.snap", day=r["snapshot"])}</span>' if r["snapshot"] else ""
+            parts.append(
+                f'<section class="repo"><h2><span class="mono">{escape(r["repo"])}</span><span class="k">'
+                f'{e("p.g.totals", days=data["days"], v=r["views"], c=r["clones"])}</span></h2>'
+                f'<div class="card">{_stats(r["stats"], r["prev_stats"], lang)}'
+                f'<div class="lg"><span><i style="background:var(--s1)"></i>{e("p.g.views")}</span>'
+                f'<span><i style="background:var(--s2)"></i>{e("p.g.clones")}</span></div>{_bars(r["series"], lang)}'
+                f'<div class="cols"><div><h3 class="k">{e("p.g.h_ref")}{snap}</h3>{_table(r["referrers"], "referrer", lang)}</div>'
+                f'<div><h3 class="k">{e("p.g.h_path")}{snap}</h3>{_table(r["paths"], "path", lang)}</div></div></div></section>')
+    return (head(t("p.title.github", lang), CSS, lang) + "<body>" + shell_html("github", "", lang)
+            + "<main>" + "".join(parts) + "</main></body></html>")

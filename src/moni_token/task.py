@@ -10,6 +10,7 @@ from pathlib import Path
 
 TASK_NAME = "moni_token check"
 MAP_TASK_NAME = "moni_token map"
+GH_TASK_NAME = "moni_token gh-traffic"
 
 
 def _ps_quote(s: str) -> str:
@@ -54,6 +55,48 @@ def map_script(python: Path, port: int = 4990, battery: bool = True) -> str:
     ])
 
 
+def gh_traffic_script(python: Path, at: str = "09:00", battery: bool = True) -> str:
+    """issue #19 (ADR-0010): `gh-traffic collect` once a day. StartWhenAvailable runs a missed day (PC off at `at`)
+    as soon as it can; GitHub keeps 14 days, so a few missed days lose nothing. While [gh_traffic] is off the run
+    returns at once without starting any process."""
+    settings = ("New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances "
+                "IgnoreNew -StartWhenAvailable")
+    if battery:
+        settings += " -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries"
+    return "; ".join([
+        "$ErrorActionPreference = 'Stop'",
+        f"$a = New-ScheduledTaskAction -Execute {_ps_quote(str(python))} -Argument '-m moni_token.cli gh-traffic collect'",
+        f"$t = New-ScheduledTaskTrigger -Daily -At {_ps_quote(at)}",
+        f"$s = {settings}",
+        "$p = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive",
+        f"Register-ScheduledTask -TaskName {_ps_quote(GH_TASK_NAME)} -Action $a -Trigger $t -Settings $s -Principal $p -Force | Out-Null",
+    ])
+
+
+def gh_uninstall_script() -> str:
+    n = GH_TASK_NAME
+    return (f"$t = Get-ScheduledTask -TaskName {_ps_quote(n)} -ErrorAction SilentlyContinue; "
+            f"if ($t) {{ Unregister-ScheduledTask -TaskName {_ps_quote(n)} -Confirm:$false; 'removed {n}' }} "
+            f"else {{ 'not registered: {n}' }}")
+
+
+def main_gh_task(at: str, battery: bool, remove: bool = False, python: Path | None = None) -> int:
+    if sys.platform != "win32":
+        print("gh-traffic install-task supports Windows Task Scheduler only. Use cron/launchd to run "
+              "`moni-token gh-traffic collect` once a day.")
+        return 2
+    if remove:
+        r = run_ps(gh_uninstall_script())
+        print(r.stdout.strip() or r.stderr.strip())
+        return r.returncode
+    r = run_ps(gh_traffic_script(python or pythonw(), at, battery))
+    if r.returncode:
+        print(r.stderr.strip() or "registration failed")
+        return 1
+    print(f"registered '{GH_TASK_NAME}': daily at {at} (a missed day runs when the PC is next on)")
+    return 0
+
+
 def uninstall_script() -> str:
     return "; ".join(
         f"$t = Get-ScheduledTask -TaskName {_ps_quote(n)} -ErrorAction SilentlyContinue; "
@@ -73,17 +116,19 @@ def run_ps(script: str) -> subprocess.CompletedProcess:
                           capture_output=True, text=True, timeout=60)
 
 
-def main_install(interval_min: int, battery: bool, map_port: int | None = None) -> int:
+def main_install(interval_min: int, battery: bool, map_port: int | None = None, python: Path | None = None) -> int:
+    """`python`: the interpreter the tasks run (default: this one). The plugin passes its stable env (ADR-0009)."""
     if sys.platform != "win32":
         print("install-task supports Windows Task Scheduler only. Use cron/launchd to run "
               "`moni-token check` every 2 minutes.")
         return 2
-    r = run_ps(install_script(pythonw(), interval_min, battery))
+    python = python or pythonw()
+    r = run_ps(install_script(python, interval_min, battery))
     if r.returncode:
         print(r.stderr.strip() or "registration failed")
         return 1
     if map_port:
-        m = run_ps(map_script(pythonw(), map_port, battery))
+        m = run_ps(map_script(python, map_port, battery))
         if m.returncode:
             print(m.stderr.strip() or "map registration failed")
             return 1

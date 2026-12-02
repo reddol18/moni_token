@@ -1,0 +1,19 @@
+{
+  "name": "gh_repo_traffic",
+  "version": 1,
+  "kind": "series",
+  "description": "Daily GitHub traffic of one repository: page views and git clones, total and unique visitors. One point per repository and UTC day (GitHub aligns traffic days to UTC midnight). Collected by moni_token gh-traffic from the REST traffic API; GitHub keeps only the last 14 days, so this series is the long-term history.",
+  "keywords": ["조회수", "방문", "방문자", "클론", "트래픽", "깃허브 트래픽", "views", "visitors", "clones", "traffic", "github traffic"],
+  "series_key": ["repo"],
+  "time_field": "day",
+  "granularity": "day",
+  "measures": ["views", "view_uniques", "clones", "clone_uniques"],
+  "fields": {
+    "repo": {"type": "string", "description": "Repository as owner/name, e.g. reddol18/moni_token.", "indexed": true},
+    "day": {"type": "string", "format": "date", "description": "The UTC calendar day the counts are for."},
+    "views": {"type": "integer", "description": "Page views of the repository that day (count)."},
+    "view_uniques": {"type": "integer", "description": "Unique visitors that viewed the repository that day."},
+    "clones": {"type": "integer", "description": "Git clones of the repository that day (count)."},
+    "clone_uniques": {"type": "integer", "description": "Unique cloners that day."}
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "moni-token",
+  "version": "0.3.0",
+  "description": "Explains why your Claude Code limit % jumped and shows where your agents are working, from local logs only. No LLM calls, nothing sent over the network.",
+  "author": { "name": "reddol18" },
+  "homepage": "https://github.com/reddol18/moni_token",
+  "repository": "https://github.com/reddol18/moni_token",
+  "license": "MIT",
+  "keywords": ["usage", "limits", "tokens", "statusline", "monitor", "agent-map", "local-only"]
+}

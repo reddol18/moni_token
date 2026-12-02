@@ -1,0 +1,18 @@
+{
+  "name": "gh_repo_path",
+  "version": 1,
+  "kind": "series",
+  "description": "Most viewed pages (paths) of one GitHub repository, as GitHub reports them on the snapshot day: the totals over the previous 14 days. One point per repository, path and snapshot day; only the top 10 paths are listed by GitHub. Do not add up consecutive snapshots: their 14-day windows overlap.",
+  "keywords": ["인기 페이지", "많이 본 페이지", "경로", "popular content", "popular path", "page"],
+  "series_key": ["repo", "path"],
+  "time_field": "snapshot_on",
+  "granularity": "day",
+  "measures": ["count_14d", "uniques_14d"],
+  "fields": {
+    "repo": {"type": "string", "description": "Repository as owner/name, e.g. reddol18/moni_token.", "indexed": true},
+    "path": {"type": "string", "description": "Page path on github.com, e.g. /reddol18/moni_token/blob/main/README.md."},
+    "snapshot_on": {"type": "string", "format": "date", "description": "Local day the snapshot was taken."},
+    "count_14d": {"type": "integer", "description": "Views of this path over the 14 days before the snapshot."},
+    "uniques_14d": {"type": "integer", "description": "Unique visitors of this path over the 14 days before the snapshot."}
+  }
+}

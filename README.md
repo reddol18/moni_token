@@ -12,6 +12,18 @@ a progress forecast, and the tool scores how accurate those forecasts turn out t
 
 Requires Python 3.12+ and [uv](https://docs.astral.sh/uv/) (more under [Install](#install)).
 
+As a Claude Code plugin, inside Claude Code:
+
+```text
+/plugin marketplace add reddol18/moni_token
+/plugin install moni-token@moni-token
+/moni-token:install-task      # collect every 2 minutes, and serve the pages at logon
+/moni-token:statusline        # optional: record the real limit % from the status line
+/moni-token:usage             # or /moni-token:map
+```
+
+Or from a clone:
+
 ```powershell
 git clone https://github.com/reddol18/moni_token.git; cd moni_token; uv sync
 uv run moni-token collect     # read existing Claude Code logs into ~/.moni_token/usage.db
@@ -84,6 +96,15 @@ reset, the cursor is shared between the 5-hour and weekly charts, and clicking a
 | Output burst | Output tokens take an unusual share | Have long results written to a file; limit output length |
 
 The cause and its numbers are facts from the logs; the interpretation is labelled as an estimate.
+
+### Add-ons (optional, off by default)
+
+The core reads local logs only. The two add-ons below run only when you turn them on, read your own account's numbers read-only, and send no local data anywhere.
+
+| Add-on | Where it shows | What it does |
+|---|---|---|
+| [AWS cost](#optional-aws-cost-in-the-status-line) | status line, a card on the usage page | Month-to-date estimated charges and the forecast. Uses only three free AWS CLI calls; paid APIs are refused in code |
+| [GitHub traffic](#optional-github-traffic) | a separate `/github` page | Daily views and clones, top referrers and paths, stars and forks of your public repos, stored once a day in Mnemento so the history outlives GitHub's 14-day window |
 
 ## How it differs from existing tools
 
@@ -171,6 +192,55 @@ Requirements: Python 3.12+ and [uv](https://docs.astral.sh/uv/). Developed and u
 macOS (`osascript`) and Linux (`notify-send`) notification paths, but they are untested; the setup commands below are
 for Windows.
 
+There are two routes: the Claude Code plugin, or a clone run with `uv`. Both use the same code and the same data in
+`~/.moni_token/`.
+
+### Claude Code plugin
+
+In Claude Code (2.1 or later):
+
+```text
+/plugin marketplace add reddol18/moni_token
+/plugin install moni-token@moni-token
+```
+
+From a terminal, the same is `claude plugin marketplace add reddol18/moni_token` and
+`claude plugin install moni-token@moni-token`. The plugin adds four commands:
+
+| Command | What it does |
+|---|---|
+| `/moni-token:install-task` | Registers the Task Scheduler tasks (Windows): `check` every 2 minutes, and the page server at logon. Arguments: `no-map`, `no-battery`, `interval N`, `remove` |
+| `/moni-token:statusline` | Adds the status line recorder to `~/.claude/settings.json` (see below). Shows the change first and asks before writing. `remove` undoes it |
+| `/moni-token:usage` | Prints the current 5-hour window and opens the usage page, http://127.0.0.1:4990/usage |
+| `/moni-token:map` | Opens the live agent map, http://127.0.0.1:4990/ |
+
+`/moni-token:usage` and `/moni-token:map` start the local page server if it is not running.
+
+How it is wired, and why:
+
+- The commands run `uv run --project <plugin folder> moni-token …`, so `uv` must be on your PATH. On the first run uv
+  builds the package. That build may download Python 3.12+ and the build backend if they are not cached yet. After
+  that, nothing is downloaded.
+- **A plugin cannot set the main status line.** Claude Code reads `statusLine` only from your settings files. So
+  `/moni-token:statusline` edits `~/.claude/settings.json` with moni_token's own code. It writes a timestamped backup
+  next to the file and uses forward slashes. If you already have a status line, for example claude-hud's, it keeps it
+  with `--wrap`.
+- The plugin folder has the version in its path (`~/.claude/plugins/cache/moni-token/moni-token/<version>/`), and an
+  old version's folder is deleted 14 days after an update. So the status line, the scheduled tasks and the page
+  server do not run from that folder. They run from a copy that `/moni-token:statusline` and `/moni-token:install-task`
+  install into `~/.moni_token/venv` ([ADR-0009](docs/adr/0009-claude-code-plugin.md)). **After updating the
+  plugin, run one of those two commands again** to refresh that copy. The page commands remind you when it is out of
+  date.
+- Uninstalling the plugin leaves the tasks, the status line entry and `~/.moni_token/` in place. Run
+  `/moni-token:install-task remove` and `/moni-token:statusline remove` first, then delete `~/.moni_token/` if you
+  want your data gone.
+
+Windows only so far (Windows 10, Claude Code 2.1.332). macOS and Linux have not been tried: `install-task` is Windows only
+(use cron or launchd to run `moni-token check`), and the status line setup and page commands should work there but are
+untested.
+
+### From a clone (uv)
+
 ```powershell
 git clone https://github.com/reddol18/moni_token.git
 cd moni_token
@@ -185,7 +255,7 @@ That's it for a one-off look. The steps below make it run on its own.
 ### 1. Refresh every 2 minutes (recommended)
 
 `check` collects new log lines, shows a desktop notification for a new spike and rewrites the report. It takes
-about a second. On Windows, register it with Task Scheduler:
+about a second. On Windows, register it with Task Scheduler (with the plugin: `/moni-token:install-task`):
 
 ```powershell
 uv run moni-token install-task                 # every 2 minutes, also on battery
@@ -200,7 +270,8 @@ option at any time.
 ### 2. Status line recorder (recommended)
 
 Claude Code passes the real limit % to the status line command. moni_token records just those numbers, which gives
-the solid "measured" line and calibrates the estimate automatically. Add this to `~/.claude/settings.json`:
+the solid "measured" line and calibrates the estimate automatically. With the plugin, `/moni-token:statusline` does
+this for you. By hand, add this to `~/.claude/settings.json`:
 
 ```json
 "statusLine": {
@@ -353,6 +424,9 @@ and collects new log lines every 5 seconds. From the logs it keeps only tool nam
 | `observe` / `calibrate` | Enter limit % you saw, for calibration |
 | `spikes`, `backfill-events`, `suggest-floor` | Detection details and tuning |
 | `cloud check` / `cloud status` | Optional AWS cost: test the setup (at most 3 free calls) / show the cache (no call) |
+| `gh-traffic check` / `collect [--dry-run]` / `status` / `install-task` | Optional GitHub traffic into Mnemento: test the setup (one `gh` call, writes nothing) / one daily run / last run (no call) / daily task |
+| `open map\|usage\|accuracy [--no-browser]` | Open a local page; starts the page server if it is not running |
+| `setup statusline [--dry-run] [--replace] [--remove]` / `setup task [--map] [--remove]` | What the plugin commands run: status line in `settings.json`, scheduled tasks, both from `~/.moni_token/venv` |
 
 Run any of them as `uv run moni-token <command>`.
 
@@ -443,6 +517,63 @@ max_calls_month = 6000
 The dashboard's write endpoint accepts only requests from its own page: same host and origin (127.0.0.1), a
 per-process token embedded in the page, JSON with the known fields only, each validated. The static `report.html` has
 no server and only shows the values and a note.
+
+## Optional: GitHub traffic
+
+GitHub keeps repo traffic (views, clones, referrers, popular pages) for **14 days only**. Turned on, moni_token reads
+it once a day for your public repos and stores it in [Mnemento](https://github.com/reddol18/mnemento) as time series,
+so the history outlives the window and can be asked about later ("pnu_api_mcp views per week since launch"). The data
+is shown on its own page, **http://127.0.0.1:4990/github**, never in the status line.
+
+- **Off by default.** While off, `gh-traffic collect` (and the scheduled task) returns at once without starting any
+  process, and the page shows only how to turn it on.
+- **Read-only GitHub calls through your own `gh` login**; moni_token stores no token and sends no local data. Only
+  `gh repo list --visibility public --source --no-archived`, `gh api repos/{owner}/{repo}` and
+  `gh api repos/{owner}/{repo}/traffic/{views,clones,popular/referrers,popular/paths}` can run; anything else is
+  refused in code. That is 5 calls per repo and one list call per day.
+- **No LLM.** Rows are written with Mnemento's deterministic series API (`mnemento.series.ingest`), not with its
+  text-ingest or `record` tools. Re-fetched days update the same point, so a second run the same day changes nothing,
+  and a missed day is filled on the next run as long as it is within the 14 days.
+- Details and the reasoning: [ADR-0010](docs/adr/0010-github-traffic-into-mnemento.md).
+
+### One-time setup
+
+1. `gh auth login` (once). Traffic needs push access, which you have on your own repos.
+2. Register the four series types in your Mnemento database: review the files in
+   [`docs/mnemento-schemas/`](docs/mnemento-schemas/) (`gh_repo_traffic`, `gh_repo_referrer`, `gh_repo_path`,
+   `gh_repo_stats`), copy them into your `MNEMENTO_SCHEMAS` folder and restart the Mnemento MCP server.
+3. Add to `~/.moni_token/config.toml`:
+
+```toml
+[gh_traffic]
+enabled = true
+mnemento_db = "C:/Users/you/.mnemento/mnemento.db"   # else the MNEMENTO_DB environment variable
+mnemento_dir = "C:/path/to/mnemento"                 # a Mnemento checkout with its .venv (the MCP server's --directory)
+# mnemento_python = ""   # or a python that can `import mnemento`
+# repos = ["someone/repo-you-can-push-to"]           # extra repos
+# exclude = ["old-repo"]                             # leave these out
+# gh_path = ""           # optional; else PATH, then the usual install folder
+# max_repos = 50
+```
+
+moni_token has no dependencies of its own, so it runs Mnemento in Mnemento's own interpreter and hands it the rows.
+Without Mnemento, `check` says `MnementoNotInstalled` and nothing is written.
+
+4. Check, try, then schedule:
+
+```powershell
+moni-token gh-traffic check              # gh found, logged in, the repo list, the DB and its types; writes nothing
+moni-token gh-traffic collect --dry-run  # fetch and print the rows; writes nothing
+moni-token gh-traffic collect            # one run: one Mnemento batch per series type
+moni-token gh-traffic install-task       # Windows: daily at 09:00 (--at HH:MM); a missed day runs when the PC is on
+moni-token gh-traffic status             # the last run in one line; no calls
+```
+
+A run is undone with Mnemento's `revert_series_batch` (the batch ids are printed and kept in
+`~/.moni_token/gh_traffic.json`). If `gh` is missing, not logged in or rate-limited, the run is skipped with a
+one-line status, and a repo you cannot read (`Forbidden`) is skipped while the others are stored.
+
+On macOS or Linux, run `moni-token gh-traffic collect` once a day from cron or launchd.
 
 ## Try it without your own data
 

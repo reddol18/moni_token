@@ -24,9 +24,14 @@ def test_no_llm_or_network_imports():
     bad = []
     for f in SRC.rglob("*.py"):
         for mod in _imports(ast.parse(f.read_text(encoding="utf-8"))):
-            if mod == "subprocess" and f.name in ("notify.py", "statusline.py", "task.py", "uia.py", "cloud.py"):
+            if mod == "subprocess" and f.name in ("notify.py", "statusline.py", "task.py", "uia.py", "cloud.py",
+                                                  "plugin.py", "gh_traffic.py"):
                 continue  # OS notifier / the user's own previous status line / Task Scheduler / opt-in Windows UI
-                # Automation reader (ADR-0007) / opt-in AWS CLI behind an allowlist (ADR-0008); all pinned by tests
+                # Automation reader (ADR-0007) / opt-in AWS CLI behind an allowlist (ADR-0008) / local `uv` install
+                # and the detached map server (ADR-0009) / opt-in read-only `gh` calls behind an allowlist and
+                # Mnemento's own interpreter for the series write (ADR-0010); all pinned by tests
+            if mod == "socket" and f.name == "plugin.py":
+                continue  # is our map server up on 127.0.0.1? (ADR-0009, pinned in test_plugin.py)
             if any(mod == m or mod.startswith(m + ".") for m in FORBIDDEN_MODULES):
                 bad.append(f"{f.name}: {mod}")
     assert not bad, bad
@@ -57,6 +62,21 @@ def test_only_cloud_py_may_name_the_aws_cli():
         if f.name != "cloud.py":
             assert "get-metric-statistics" not in text and "describe-budget" not in text, f.name
         assert '"ce"' not in text or f.name == "cloud.py", f.name
+
+
+def test_only_gh_traffic_py_may_name_the_gh_cli():
+    """ADR-0010: `gh` is reached only through gh_traffic.guard; Mnemento only through its deterministic series API."""
+    for f in SRC.rglob("*.py"):
+        text = f.read_text(encoding="utf-8")
+        if f.name != "gh_traffic.py":
+            assert "/traffic/" not in text and '"repo", "list"' not in text, f.name
+        for llm_path in ("ingest_preview", "ingest_apply", "Keeper", "keeper", "record_series", "ClaudeCLIAdapter"):
+            assert llm_path not in text or f.name not in ("gh_traffic.py", "mnemento_writer.py", "ghpage.py"), \
+                (f.name, llm_path)
+    tree = ast.parse((SRC / "mnemento_writer.py").read_text(encoding="utf-8"))
+    mods = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | \
+        {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    assert {m for m in mods if m.startswith("mnemento")} == {"mnemento", "mnemento.series"}
 
 
 def test_no_claude_cli_invocation_strings():

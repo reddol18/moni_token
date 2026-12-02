@@ -87,10 +87,15 @@ def shell_html(current: str, base: str = "", lang: str = "ko") -> str:
     tab = lambda key, href, label: (f'<a href="{href}{q}"{" aria-current=page" if key == current else ""}>'
                                     f'{escape(t(label, lang))}</a>')
     other = "en" if lang == "ko" else "ko"
+    gh = ""
+    if not base:   # issue #19: the GitHub traffic page is linked only from served pages, and only while it is on
+        from .settings import load_gh_traffic_params
+        if load_gh_traffic_params().enabled:
+            gh = tab("github", "/github", "p.nav.github")
     toggle = "" if base else (f'<button type="button" onclick="toggleLang()" lang="{other}" '
                               f'aria-label="{escape(t("p.lang_aria", lang))}">{NATIVE[other]}</button>')
     return (f'<header class="shell"><span class="brand">moni_token</span><nav>{tab("map", base + "/", "p.nav.map")}'
-            f'{tab("usage", base + "/usage", "p.nav.usage")}{tab("accuracy", base + "/accuracy", "p.nav.accuracy")}</nav>'
+            f'{tab("usage", base + "/usage", "p.nav.usage")}{tab("accuracy", base + "/accuracy", "p.nav.accuracy")}{gh}</nav>'
             f'<span class="lim" id="lim"></span><span class="sp"></span><span class="meta" id="meta"></span>{toggle}'
             f'<button type="button" onclick="toggleTheme()" aria-label="{escape(t("p.theme_aria", lang))}">'
             f'{escape(t("p.theme", lang))}</button></header>')

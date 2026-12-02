@@ -25,6 +25,16 @@ Example config.toml:
     metric_min = 10             # CloudWatch EstimatedCharges every N minutes (>= 5)
     budget_h = 6                # Budgets DescribeBudget every N hours (>= 1)
     max_calls_month = 6000      # all calls stop past this until next month
+
+    [gh_traffic]                # GitHub repo traffic into Mnemento (issue #19, ADR-0010); off by default
+    enabled = false
+    repos = []                  # extra "owner/name" repos (you need push access for traffic)
+    exclude = []                # "owner/name" or "name" to leave out of the default list
+    mnemento_db = ""            # Mnemento SQLite file; else the MNEMENTO_DB environment variable
+    mnemento_dir = ""           # a Mnemento checkout with its .venv (e.g. the --directory of the MCP server)
+    mnemento_python = ""        # or: a python that can `import mnemento` (wins over mnemento_dir)
+    gh_path = ""                # optional: full path to gh.exe; else PATH, then the usual install folder
+    max_repos = 50              # at most this many repos per run (5 read calls each)
 """
 import json
 import re
@@ -179,6 +189,44 @@ def update_cloud_params(values: dict, path=None) -> CloudParams:
     p = replace(load_cloud_params(path), **{k: v for k, v in values.items() if k in EDITABLE})
     save_cloud_params(p, path)
     return p
+
+
+REPO_RX = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}")
+
+
+def repo_name_ok(s) -> bool:
+    """`owner/name` as GitHub allows it, never `.`/`..` (the name goes into an API path)."""
+    return isinstance(s, str) and bool(REPO_RX.fullmatch(s)) and s.split("/")[1] not in (".", "..")
+
+
+@dataclass(frozen=True)
+class GhTrafficParams:
+    """[gh_traffic] in config.toml (issue #19, ADR-0010). Off by default; nothing runs while off."""
+    enabled: bool = False
+    repos: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+    mnemento_db: str = ""
+    mnemento_dir: str = ""
+    mnemento_python: str = ""
+    gh_path: str = ""
+    max_repos: int = 50
+
+
+def load_gh_traffic_params(path=None) -> GhTrafficParams:
+    p = path or (config.data_dir() / "config.toml")
+    try:
+        raw = tomllib.loads(p.read_text(encoding="utf-8")).get("gh_traffic", {})
+    except (OSError, tomllib.TOMLDecodeError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    s = lambda k: raw.get(k).strip() if isinstance(raw.get(k), str) else ""
+    lst = lambda k: tuple(dict.fromkeys(x.strip() for x in raw.get(k) or [] if isinstance(x, str) and x.strip())) \
+        if isinstance(raw.get(k), list) else ()
+    return GhTrafficParams(enabled=raw.get("enabled") is True, repos=tuple(r for r in lst("repos") if repo_name_ok(r)),
+                           exclude=lst("exclude"), mnemento_db=s("mnemento_db"), mnemento_dir=s("mnemento_dir"),
+                           mnemento_python=s("mnemento_python"), gh_path=s("gh_path"),
+                           max_repos=_int(raw.get("max_repos"), 50, 1, 500))
 
 
 def load_spike_params(path=None) -> SpikeParams:

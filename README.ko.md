@@ -12,6 +12,18 @@
 
 Python 3.12 이상과 [uv](https://docs.astral.sh/uv/)가 필요합니다(자세한 내용은 [설치](#설치)).
 
+Claude Code 플러그인으로 설치하려면 Claude Code 안에서:
+
+```text
+/plugin marketplace add reddol18/moni_token
+/plugin install moni-token@moni-token
+/moni-token:install-task      # 2분마다 수집, 로그인할 때 페이지 서버 시작
+/moni-token:statusline        # 선택: 상태줄에서 실제 한도 %를 기록
+/moni-token:usage             # 또는 /moni-token:map
+```
+
+또는 저장소를 받아서:
+
 ```powershell
 git clone https://github.com/reddol18/moni_token.git; cd moni_token; uv sync
 uv run moni-token collect     # 기존 Claude Code 로그를 ~/.moni_token/usage.db로 읽어 들임
@@ -83,6 +95,15 @@ moni_token은 Claude Code의 로컬 로그를 읽어서 이 질문에 답합니�
 | 출력 폭주 | output 토큰 비중이 비정상적으로 큼 | 긴 결과물은 파일로 쓰게 하고 출력 길이 제한 |
 
 원인과 근거 수치는 로그에서 확인한 사실이고, 해석에는 "추정"이라고 표시합니다.
+
+### 부가기능 (선택, 기본은 꺼짐)
+
+본 기능은 로컬 로그만 읽습니다. 아래 두 부가기능은 켰을 때만 동작하며, 본인 계정의 값을 읽기 전용으로 가져옵니다. 로컬 데이터는 어디에도 보내지 않습니다.
+
+| 부가기능 | 보이는 곳 | 하는 일 |
+|---|---|---|
+| [AWS 비용](#선택-상태줄에-aws-비용) | 상태줄, 사용량 페이지 카드 | 이번 달 누적 예상 비용과 예측치. 무료 AWS CLI 호출 3종만 사용하고 유료 API는 코드에서 막음 |
+| [GitHub 트래픽](#선택-github-트래픽) | 별도 `/github` 페이지 | 공개 저장소의 일별 조회·클론, 상위 유입 경로·페이지, 스타·포크를 하루 한 번 Mnemento에 쌓아, GitHub의 14일 보관 기간이 지나도 추이를 볼 수 있음 |
 
 ## 기존 도구와의 차이
 
@@ -166,6 +187,54 @@ moni_token은 이 도구들을 대체하려는 게 아닙니다. 합계는 ccusa
 필요한 것: Python 3.12 이상, [uv](https://docs.astral.sh/uv/). Windows 10/11에서 개발하고 쓰고 있습니다. 코드에
 macOS(`osascript`)·Linux(`notify-send`) 알림 경로가 있지만 시험해 보지 않았고, 아래 설정 명령은 Windows 기준입니다.
 
+설치 방법은 두 가지입니다. Claude Code 플러그인으로 설치하거나, 저장소를 받아 `uv`로 실행합니다. 어느 쪽이든 같은 코드를
+쓰고, 데이터도 같은 `~/.moni_token/`에 쌓입니다.
+
+### Claude Code 플러그인
+
+Claude Code(2.1 이상) 안에서:
+
+```text
+/plugin marketplace add reddol18/moni_token
+/plugin install moni-token@moni-token
+```
+
+터미널에서는 `claude plugin marketplace add reddol18/moni_token`, `claude plugin install moni-token@moni-token`로
+같은 일을 합니다. 플러그인을 설치하면 명령 네 개가 생깁니다.
+
+| 명령 | 하는 일 |
+|---|---|
+| `/moni-token:install-task` | 작업 스케줄러에 작업을 등록합니다(Windows). `check`를 2분마다 돌리고, 로그인할 때 페이지 서버를 시작합니다. 인자: `no-map`, `no-battery`, `interval N`, `remove` |
+| `/moni-token:statusline` | `~/.claude/settings.json`에 상태줄 기록기를 넣습니다(아래 설명). 바뀔 내용을 먼저 보여 주고, 쓰기 전에 확인을 받습니다. `remove`로 되돌립니다 |
+| `/moni-token:usage` | 현재 5시간 구간을 보여 주고 사용량 페이지 http://127.0.0.1:4990/usage 를 엽니다 |
+| `/moni-token:map` | 실시간 에이전트 지도 http://127.0.0.1:4990/ 을 엽니다 |
+
+`/moni-token:usage`와 `/moni-token:map`은 페이지 서버가 꺼져 있으면 켭니다.
+
+동작 방식과 그 이유:
+
+- 명령은 `uv run --project <플러그인 폴더> moni-token …`으로 실행됩니다. 그래서 PATH에 `uv`가 있어야 합니다. 처음
+  실행할 때 uv가 패키지를 빌드합니다. 이때 Python 3.12 이상과 빌드 도구가 캐시에 없으면 내려받을 수 있습니다. 그 뒤로는
+  아무것도 내려받지 않습니다.
+- **플러그인은 메인 상태줄을 직접 설정할 수 없습니다.** Claude Code는 `statusLine`을 사용자 설정 파일에서만 읽습니다.
+  그래서 `/moni-token:statusline`이 moni_token 자체 코드로 `~/.claude/settings.json`을 고칩니다. 고치기 전에 같은 폴더에
+  시각이 붙은 백업을 만들고, 경로는 슬래시(`/`)로 씁니다. 이미 쓰는 상태줄(예: claude-hud)이 있으면 `--wrap`으로 그대로
+  살립니다.
+- 플러그인 폴더 경로에는 버전이 들어갑니다(`~/.claude/plugins/cache/moni-token/moni-token/<버전>/`). 업데이트하면 옛
+  버전 폴더는 14일 뒤에 지워집니다. 그래서 상태줄, 예약 작업, 페이지 서버는 이 폴더에서 돌지 않습니다.
+  `/moni-token:statusline`과 `/moni-token:install-task`가 `~/.moni_token/venv`에 따로 설치한 사본에서 돕니다
+  ([ADR-0009](docs/adr/0009-claude-code-plugin.md)). **플러그인을 업데이트한 뒤에는 이 두 명령 중 하나를 한 번 다시
+  실행해** 사본을 새로 고치세요. 사본이 오래되면 페이지 명령이 알려 줍니다.
+- 플러그인을 제거해도 예약 작업, 상태줄 설정, `~/.moni_token/`은 남습니다. 제거하기 전에
+  `/moni-token:install-task remove`와 `/moni-token:statusline remove`를 실행하세요. 데이터까지 지우려면
+  `~/.moni_token/`을 지우면 됩니다.
+
+지금까지는 Windows에서만 확인했습니다(Windows 10, Claude Code 2.1.332). macOS와 Linux는 시험해 보지 않았습니다.
+`install-task`는 Windows 전용입니다(cron이나 launchd로 `moni-token check`를 돌리세요). 상태줄 설정과 페이지 명령은
+macOS·Linux에서도 동작하도록 만들었지만 시험하지 않았습니다.
+
+### 저장소를 받아서 (uv)
+
 ```powershell
 git clone https://github.com/reddol18/moni_token.git
 cd moni_token
@@ -180,7 +249,7 @@ start $HOME\.moni_token\report.html
 ### 1. 2분마다 갱신 (권장)
 
 `check`는 새 로그를 읽고, 새 급상승이 있으면 데스크톱 알림을 띄우고, 리포트를 다시 씁니다. 1초 정도 걸립니다.
-Windows 작업 스케줄러에 등록하세요.
+Windows 작업 스케줄러에 등록하세요(플러그인이라면 `/moni-token:install-task`).
 
 ```powershell
 uv run moni-token install-task                 # 2분마다, 배터리 사용 중에도 실행
@@ -194,7 +263,8 @@ uv run moni-token uninstall-task               # 둘 다 해제
 ### 2. 상태줄 기록기 (권장)
 
 Claude Code는 상태줄 명령에 실제 한도 %를 넘겨 줍니다. moni_token은 그 숫자만 기록해서 그래프의 실선(실측)을 그리고,
-추정값도 자동으로 보정합니다. `~/.claude/settings.json`에 다음을 추가하세요.
+추정값도 자동으로 보정합니다. 플러그인이라면 `/moni-token:statusline`이 대신 해 줍니다. 직접 하려면
+`~/.claude/settings.json`에 다음을 추가하세요.
 
 ```json
 "statusLine": {
@@ -341,6 +411,9 @@ main 에이전트는 진행 예측을 하지 않습니다. 권장 구성에서 m
 | `observe` / `calibrate` | 화면에서 본 한도 %를 입력해 보정 |
 | `spikes`, `backfill-events`, `suggest-floor` | 탐지 세부 정보와 기준값 조정 |
 | `cloud check` / `cloud status` | 선택 기능 AWS 비용: 설정 점검(무료 호출 최대 3회) / 캐시 보기(호출 없음) |
+| `gh-traffic check` / `collect [--dry-run]` / `status` / `install-task` | 선택 기능 GitHub 트래픽 → Mnemento: 설정 점검(`gh` 1회, 쓰지 않음) / 하루 1회 실행 / 마지막 실행(호출 없음) / 매일 예약 작업 |
+| `open map\|usage\|accuracy [--no-browser]` | 로컬 페이지를 엽니다. 페이지 서버가 꺼져 있으면 켭니다 |
+| `setup statusline [--dry-run] [--replace] [--remove]` / `setup task [--map] [--remove]` | 플러그인 명령이 실행하는 것: `settings.json`의 상태줄, 예약 작업. 둘 다 `~/.moni_token/venv`에서 돕니다 |
 
 모두 `uv run moni-token <명령>`으로 실행합니다.
 
@@ -428,6 +501,63 @@ max_calls_month = 6000
 
 대시보드의 쓰기 엔드포인트는 자기 페이지에서 온 요청만 받습니다. 같은 호스트와 출처(127.0.0.1), 페이지에 심은
 프로세스별 토큰, 알려진 필드만 담은 JSON, 값마다 검증. 정적 `report.html`은 서버가 없어 값과 안내만 보여 줍니다.
+
+## 선택: GitHub 트래픽
+
+GitHub는 저장소 트래픽(조회, 클론, 유입 경로, 많이 본 페이지)을 **14일치만** 보관합니다. 이 기능을 켜면 moni_token이
+하루 한 번 내 공개 저장소의 트래픽을 읽어 [Mnemento](https://github.com/reddol18/mnemento)에 시계열로 저장합니다.
+그래서 14일이 지나도 기록이 남고, 나중에 "pnu_api_mcp 출시 이후 주별 조회수"처럼 물어볼 수 있습니다.
+데이터는 상태줄이 아니라 별도 페이지 **http://127.0.0.1:4990/github**에서 봅니다.
+
+- **기본은 꺼짐.** 꺼져 있으면 `gh-traffic collect`(예약 작업 포함)는 프로세스를 하나도 띄우지 않고 바로 끝나며,
+  페이지는 켜는 방법만 보여 줍니다.
+- **내 `gh` 로그인으로 읽기 전용 GitHub 호출만** 합니다. moni_token은 토큰을 저장하지 않고 로컬 데이터를 보내지 않습니다.
+  실행할 수 있는 것은 `gh repo list --visibility public --source --no-archived`, `gh api repos/{owner}/{repo}`,
+  `gh api repos/{owner}/{repo}/traffic/{views,clones,popular/referrers,popular/paths}`뿐이고, 나머지는 코드에서
+  거부합니다. 하루에 저장소당 5회, 목록 1회입니다.
+- **LLM 없음.** Mnemento의 결정론적 시계열 API(`mnemento.series.ingest`)로 씁니다. 텍스트 입력(ingest)이나 `record`
+  도구는 쓰지 않습니다. 다시 받은 날짜는 같은 점을 갱신하므로 같은 날 두 번 돌려도 바뀌는 것이 없고, 빠진 날은 14일
+  안이면 다음 실행 때 채워집니다.
+- 자세한 내용과 근거: [ADR-0010](docs/adr/0010-github-traffic-into-mnemento.md)
+
+### 1회 설정
+
+1. `gh auth login` (한 번). 트래픽은 푸시 권한이 필요하며, 내 저장소에는 있습니다.
+2. Mnemento DB에 시계열 유형 네 개를 등록합니다. [`docs/mnemento-schemas/`](docs/mnemento-schemas/)의 파일
+   (`gh_repo_traffic`, `gh_repo_referrer`, `gh_repo_path`, `gh_repo_stats`)을 검토한 뒤 `MNEMENTO_SCHEMAS` 폴더에
+   복사하고 Mnemento MCP 서버를 다시 시작하세요.
+3. `~/.moni_token/config.toml`에 추가:
+
+```toml
+[gh_traffic]
+enabled = true
+mnemento_db = "C:/Users/you/.mnemento/mnemento.db"   # 없으면 MNEMENTO_DB 환경 변수
+mnemento_dir = "C:/path/to/mnemento"                 # .venv가 있는 Mnemento 폴더(MCP 서버의 --directory)
+# mnemento_python = ""   # 또는 `import mnemento`가 되는 파이썬
+# repos = ["someone/repo-you-can-push-to"]           # 추가할 저장소
+# exclude = ["old-repo"]                             # 뺄 저장소
+# gh_path = ""           # 선택. 없으면 PATH, 그다음 일반 설치 폴더
+# max_repos = 50
+```
+
+moni_token은 자체 의존성이 없어서, Mnemento를 Mnemento 자신의 인터프리터로 실행하고 행을 넘겨줍니다.
+Mnemento가 없으면 `check`가 `MnementoNotInstalled`를 알리고 아무것도 쓰지 않습니다.
+
+4. 점검하고, 시험하고, 예약합니다:
+
+```powershell
+moni-token gh-traffic check              # gh, 로그인, 저장소 목록, DB와 유형 확인. 쓰지 않음
+moni-token gh-traffic collect --dry-run  # 받아서 행만 출력. 쓰지 않음
+moni-token gh-traffic collect            # 1회 실행: 시계열 유형마다 Mnemento batch 하나
+moni-token gh-traffic install-task       # Windows: 매일 09:00(--at HH:MM). 놓친 날은 PC가 켜지면 실행
+moni-token gh-traffic status             # 마지막 실행 한 줄. 호출 없음
+```
+
+한 번의 실행은 Mnemento의 `revert_series_batch`로 되돌릴 수 있습니다(batch id는 출력되고
+`~/.moni_token/gh_traffic.json`에도 남습니다). `gh`가 없거나, 로그인이 안 됐거나, 호출 한도에 걸리면 그 실행은 건너뛰고
+한 줄 상태만 남깁니다. 읽을 수 없는 저장소(`Forbidden`)는 건너뛰고 나머지는 저장합니다.
+
+macOS나 Linux에서는 cron이나 launchd로 `moni-token gh-traffic collect`를 하루 한 번 실행하세요.
 
 ## 내 데이터 없이 써 보기
 

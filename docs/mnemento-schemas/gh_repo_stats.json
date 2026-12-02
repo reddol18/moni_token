@@ -1,0 +1,19 @@
+{
+  "name": "gh_repo_stats",
+  "version": 1,
+  "kind": "series",
+  "description": "Daily snapshot of one GitHub repository's counters: stars, forks, watchers (people subscribed to notifications) and open issues (GitHub counts open pull requests here too). One point per repository and snapshot day.",
+  "keywords": ["스타", "별", "포크", "워처", "구독자", "열린 이슈", "stars", "forks", "watchers", "open issues"],
+  "series_key": ["repo"],
+  "time_field": "snapshot_on",
+  "granularity": "day",
+  "measures": ["stars", "forks", "watchers", "open_issues"],
+  "fields": {
+    "repo": {"type": "string", "description": "Repository as owner/name, e.g. reddol18/moni_token.", "indexed": true},
+    "snapshot_on": {"type": "string", "format": "date", "description": "Local day the snapshot was taken."},
+    "stars": {"type": "integer", "description": "Stargazers (stars) at the snapshot."},
+    "forks": {"type": "integer", "description": "Forks at the snapshot."},
+    "watchers": {"type": "integer", "description": "Watchers: people subscribed to the repository's notifications (subscribers_count)."},
+    "open_issues": {"type": "integer", "description": "Open issues plus open pull requests at the snapshot (open_issues_count)."}
+  }
+}

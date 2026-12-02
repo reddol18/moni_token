@@ -1,0 +1,22 @@
+# Changelog
+
+## 0.3.0 — unreleased
+
+- **Claude Code plugin.** Install with `/plugin marketplace add reddol18/moni_token` and
+  `/plugin install moni-token@moni-token`. It adds four commands:
+  - `/moni-token:install-task` registers the scheduled tasks (Windows).
+  - `/moni-token:statusline` sets up the status line recorder in `~/.claude/settings.json`. It shows the change first,
+    writes a backup, keeps an existing status line with `--wrap`, and `remove` undoes it.
+  - `/moni-token:usage` and `/moni-token:map` open the local pages and start the page server if it is not running.
+- The status line, the scheduled tasks and the page server run from a stable copy in `~/.moni_token/venv`, so plugin
+  updates do not break them ([ADR-0009](docs/adr/0009-claude-code-plugin.md)).
+- New CLI subcommands: `open map|usage|accuracy` and `setup statusline|task|env`.
+- Windows only so far. macOS and Linux are untested.
+- **GitHub traffic into Mnemento (opt-in, off by default).** `moni-token gh-traffic check|collect|status|install-task`
+  reads views, clones, top referrers, popular pages and star/fork counts of your public repos once a day with
+  read-only `gh` calls, and keeps them in Mnemento as series beyond GitHub's 14 days. Shown on the new `/github` page
+  (`open github`), never in the status line ([ADR-0010](docs/adr/0010-github-traffic-into-mnemento.md)).
+
+## 0.2.0 and earlier
+
+See the git history.
