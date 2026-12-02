@@ -305,6 +305,81 @@ def run_writer(python: str, payload: dict, run=None) -> dict:
     return out if isinstance(out, dict) else dict(ok=False, code="WriterError")
 
 
+def stored_repos(db: str) -> list[str]:
+    """Repos with traffic in Mnemento (read-only)."""
+    con = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        keys = con.execute("SELECT DISTINCT key FROM series_points WHERE type = 'gh_repo_traffic'").fetchall()
+    finally:
+        con.close()
+    out = []
+    for (k,) in keys:
+        try:
+            r = json.loads(k)[0]
+        except (ValueError, IndexError, TypeError):
+            continue
+        if repo_name_ok(r):
+            out.append(r)
+    return out
+
+
+def known_repos(p: GhTrafficParams) -> list[str]:
+    """The owner's tracked repos (issue #20): the last run's list, `repos` from the settings and the repos already in
+    Mnemento. The own-clone counter drops any other repo."""
+    out = [r for r in load_state().get("repos") or [] if repo_name_ok(r)] + list(p.repos)
+    db = resolve_db(p)
+    if db and Path(db).is_file():
+        try:
+            out += stored_repos(db)
+        except sqlite3.Error:
+            pass
+    return sorted(dict.fromkeys(out), key=str.lower)
+
+
+def scan_own_clones(p: GhTrafficParams, usage_db=None, projects=None) -> dict:
+    """Count the owner's own fetches from the logs into moni_token's DB (issue #20). Local only: no process, no
+    network. Never touches Mnemento."""
+    from .db import connect
+    from .ownclones import Known, scan
+    con = connect(usage_db or config.db_path())
+    try:
+        return scan(con, Path(projects or config.claude_projects_dir()), Known(known_repos(p)))
+    finally:
+        con.close()
+
+
+# --- check result and the dashboard switch (the AWS card's pattern, ADR-0008) ---------------------------------------
+
+def settings_key(p: GhTrafficParams) -> str:
+    """A passed check counts only for the settings it ran with."""
+    return json.dumps([sorted(p.repos), sorted(p.exclude), resolve_db(p), p.mnemento_dir, p.mnemento_python,
+                       p.gh_path, p.max_repos])
+
+
+def save_check(p: GhTrafficParams, res: dict, now_ms: int) -> None:
+    st = load_state()
+    st["check"] = dict(ok=bool(res.get("ok")), at_ms=now_ms, key=settings_key(p),
+                       steps=[dict(id=s["id"], ok=s["ok"], code=s["code"]) for s in res.get("steps") or []])
+    save_state(st)
+
+
+def check_passed(p: GhTrafficParams) -> bool:
+    c = load_state().get("check") or {}
+    return bool(c.get("ok")) and c.get("key") == settings_key(p)
+
+
+def view(p: GhTrafficParams, served: bool = False, token: str | None = None) -> dict:
+    """The usage page's GitHub traffic card. The static report gets no token."""
+    st = load_state()
+    c = st.get("check")
+    v = dict(served=served, enabled=p.enabled, last=status_line(st), db=resolve_db(p) or None,
+             check=dict(ok=c.get("ok"), at_ms=c.get("at_ms"), matches=c.get("key") == settings_key(p),
+                        steps=c.get("steps")) if isinstance(c, dict) else None)
+    if served:
+        v["token"] = token
+    return v
+
+
 # --- state --------------------------------------------------------------------------------------------------------
 
 def state_path() -> Path:
@@ -431,6 +506,10 @@ def _collect(p, now_ms, dry_run, exe, run, writer_run) -> dict:
     except GhError as e:
         return dict(ok=False, code=e.code, calls=gh.calls)
     base = dict(repos=len(repos), calls=gh.calls, repo_errors=errors, counts={t: len(v) for t, v in rows.items()})
+    if not dry_run:   # issue #20: the own-clone counter matches only these repos
+        st = load_state()
+        st["repos"] = list(repos)
+        save_state(st)
     if dry_run:
         return dict(ok=True, dry_run=True, rows=rows, **base)
     payload = dict(mode="write", db=db, by="moni_token gh-traffic",

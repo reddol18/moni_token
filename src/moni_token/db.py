@@ -158,6 +158,26 @@ CREATE TABLE IF NOT EXISTS forecast_snaps (
     scope TEXT,
     PRIMARY KEY (session_id, agent_id, calls)
 );
+-- issue #20 (ADR-0011): the owner's own fetches of their GitHub repos, counted from the logs. Only these four values;
+-- the command a count came from is matched in memory and dropped.
+CREATE TABLE IF NOT EXISTS own_clones (
+    day TEXT NOT NULL,           -- UTC calendar day (GitHub's traffic days are UTC)
+    repo TEXT NOT NULL,          -- owner/name, one of the owner's tracked repos
+    kind TEXT NOT NULL,          -- clone | fetch | plugin_add | plugin_update | plugin_install | pip
+    count INTEGER NOT NULL,
+    PRIMARY KEY (day, repo, kind)
+);
+-- the scan's own read position per log file, and the ids of tool calls already counted (a resumed session copies
+-- earlier lines into a new file); no content
+CREATE TABLE IF NOT EXISTS own_clone_files (
+    path TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    mtime REAL NOT NULL,
+    offset INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS own_clone_seen (
+    id TEXT PRIMARY KEY
+);
 """
 
 
@@ -165,7 +185,10 @@ SCHEMA_VERSION = 7
 # user input cannot be rebuilt from the logs: kept across schema rebuilds
 PRESERVE = {"calib_manual": "1=1", "limit_obs": "source IN ('usage', 'manual')",
             "checklist_snaps": "1=1",   # snapshots are history: the logs cannot rebuild them
-            "forecast_snaps": "1=1"}
+            "forecast_snaps": "1=1",
+            # issue #20: Claude Code deletes old logs, so these counts may no longer be rebuildable; their offsets and
+            # seen ids stay with them so a rebuild does not count the same lines twice
+            "own_clones": "1=1", "own_clone_files": "1=1", "own_clone_seen": "1=1"}
 
 
 def connect(path: Path | str) -> sqlite3.Connection:

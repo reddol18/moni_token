@@ -229,6 +229,46 @@ def load_gh_traffic_params(path=None) -> GhTrafficParams:
                            max_repos=_int(raw.get("max_repos"), 50, 1, 500))
 
 
+def set_gh_traffic_enabled(on: bool, path=None) -> Path:
+    """The dashboard's and the CLI's on/off for [gh_traffic] (issue #20). Only the `enabled` line of that table is
+    written (added when missing); every other line, the table's other keys and all comments stay as they are."""
+    if not isinstance(on, bool):
+        raise ValueError("enabled must be a boolean")
+    path = path or (config.data_dir() / "config.toml")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = ""
+    lines = text.splitlines()
+    val = "true" if on else "false"
+    head = re.compile(r"^\s*\[\s*gh_traffic\s*\]")
+    i = next((n for n, ln in enumerate(lines) if head.match(ln)), None)
+    if i is None:
+        lines += ([""] if lines and lines[-1].strip() else []) + [
+            "[gh_traffic]   # GitHub traffic (issue #19, ADR-0010); switched by the dashboard", f"enabled = {val}"]
+    else:
+        j = next((n for n in range(i + 1, len(lines)) if lines[n].lstrip().startswith("[")), len(lines))
+        key = re.compile(r"^(\s*enabled\s*=\s*)(true|false)(\s*(?:#.*)?)$")
+        k = next((n for n in range(i + 1, j) if key.match(lines[n])), None)
+        if k is None:
+            if any(re.match(r"^\s*enabled\s*=", lines[n]) for n in range(i + 1, j)):
+                raise ValueError("[gh_traffic] enabled has a value this cannot rewrite")
+            lines.insert(i + 1, f"enabled = {val}")
+        else:
+            lines[k] = key.sub(lambda m: m.group(1) + val + m.group(3), lines[k])
+    out = "\n".join(lines) + "\n"
+    before = tomllib.loads(text) if text else {}
+    after = tomllib.loads(out)                            # never write a file we could not read back
+    before.setdefault("gh_traffic", {})["enabled"] = on
+    if after != before:
+        raise ValueError("config round-trip mismatch")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".toml.tmp")
+    tmp.write_text(out, encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
 def load_spike_params(path=None) -> SpikeParams:
     p = path or (config.data_dir() / "config.toml")
     try:

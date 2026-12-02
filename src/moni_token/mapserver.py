@@ -26,7 +26,7 @@ from .ui import fill, head, shell_html
 HOST = "127.0.0.1"
 RECORD_S = 20
 MAX_BODY = 4096
-POST_PATHS = ("/api/cloud/check", "/api/cloud/settings")
+POST_PATHS = ("/api/cloud/check", "/api/cloud/settings", "/api/gh/check", "/api/gh/settings")
 
 
 def page(lang: str = "ko") -> str:
@@ -93,6 +93,8 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
                 body = json.loads(self.rfile.read(n) or b"{}")
             except ValueError:
                 return self._json(400, dict(error="json"))
+            if u.path.startswith("/api/gh/"):
+                return self._gh_post(u.path, body)
             vals, bad = validate_cloud_fields(body)
             if u.path == "/api/cloud/check" and "enabled" in vals:
                 bad.append("enabled")
@@ -108,6 +110,28 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
                 return self._json(409, dict(error="check_first", view=cloud.view(cur, now, True, token)))
             p = update_cloud_params(vals)
             return self._json(200, dict(view=cloud.view(p, now, True, token)))
+
+        def _gh_post(self, path: str, body) -> None:
+            """issue #20: the GitHub traffic switch. Check takes no fields; settings takes `enabled` only. Turning it
+            on needs a passed check for the current settings, as the AWS card does."""
+            from . import gh_traffic as g
+            from .settings import load_gh_traffic_params, set_gh_traffic_enabled
+            allowed = ("enabled",) if path == "/api/gh/settings" else ()
+            bad = sorted(k for k in body) if not isinstance(body, dict) else sorted(k for k in body if k not in allowed)
+            if not isinstance(body, dict) or bad or (allowed and not isinstance(body.get("enabled"), bool)):
+                return self._json(400, dict(error="fields", fields=bad or ["enabled"]))
+            p = load_gh_traffic_params()
+            if path == "/api/gh/check":
+                res = g.check(p)
+                g.save_check(p, res, int(time.time() * 1000))
+                return self._json(200, dict(check=res, view=g.view(p, True, token)))
+            if body["enabled"] and not g.check_passed(p):
+                return self._json(409, dict(error="check_first", view=g.view(p, True, token)))
+            try:
+                set_gh_traffic_enabled(body["enabled"])
+            except (ValueError, OSError):
+                return self._json(500, dict(error="config", view=g.view(p, True, token)))
+            return self._json(200, dict(view=g.view(load_gh_traffic_params(), True, token)))
 
         def _send(self, code: int, body: bytes, ctype: str) -> None:
             self.send_response(code)
@@ -133,6 +157,9 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
                     now = int(time.time() * 1000)
                     data = build_data(con, now, lang=lg)
                     data["cloud"] = cloud.view(load_cloud_params(), now, served=True, token=token)   # issue #18
+                    from . import gh_traffic
+                    from .settings import load_gh_traffic_params
+                    data["gh"] = gh_traffic.view(load_gh_traffic_params(), served=True, token=token)   # issue #20
                     html = render(data, map_base="", lang=lg)
                 finally:
                     con.close()
@@ -150,7 +177,20 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
                 from datetime import date
                 from . import ghpage
                 from .settings import load_gh_traffic_params
-                html = ghpage.render(ghpage.build(load_gh_traffic_params(), date.today()), lg)
+                p = load_gh_traffic_params()
+                own = None
+                if p.enabled:   # issue #20: our own clones, counted from the logs (incremental) and read back
+                    from . import gh_traffic, ownclones
+                    try:
+                        gh_traffic.scan_own_clones(p, db, projects)
+                        con = connect(db)
+                        try:
+                            own = ownclones.load(con)
+                        finally:
+                            con.close()
+                    except Exception:   # the page still shows GitHub's numbers
+                        own = None
+                html = ghpage.render(ghpage.build(p, date.today(), own=own), lg)
                 return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
             if u.path == "/api/state":
                 con = connect(db)

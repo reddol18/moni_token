@@ -525,8 +525,12 @@ it once a day for your public repos and stores it in [Mnemento](https://github.c
 so the history outlives the window and can be asked about later ("pnu_api_mcp views per week since launch"). The data
 is shown on its own page, **http://127.0.0.1:4990/github**, never in the status line.
 
-- **Off by default.** While off, `gh-traffic collect` (and the scheduled task) returns at once without starting any
-  process, and the page shows only how to turn it on.
+- **Off by default, switched from the dashboard.** The usage page (`/usage`) has a **GitHub traffic** card with
+  **Check** (runs `gh-traffic check`, writes nothing) and **Turn on / Turn off**; turning on needs a passed check, as
+  with AWS cost. The CLI does the same: `moni-token gh-traffic enable` (runs the check first) and `disable`. Only the
+  `enabled` line of `[gh_traffic]` in `config.toml` is rewritten; other keys and comments stay. While off,
+  `gh-traffic collect` (and the scheduled task) returns at once without starting any process, `/github` shows only a
+  short note and the top bar has no link to it. **Data already stored in Mnemento is kept.**
 - **Read-only GitHub calls through your own `gh` login**; moni_token stores no token and sends no local data. Only
   `gh repo list --visibility public --source --no-archived`, `gh api repos/{owner}/{repo}` and
   `gh api repos/{owner}/{repo}/traffic/{views,clones,popular/referrers,popular/paths}` can run; anything else is
@@ -574,6 +578,26 @@ A run is undone with Mnemento's `revert_series_batch` (the batch ids are printed
 one-line status, and a repo you cannot read (`Forbidden`) is skipped while the others are stored.
 
 On macOS or Linux, run `moni-token gh-traffic collect` once a day from cron or launchd.
+
+### Your own clones (an estimate)
+
+GitHub's clone counts include your own clones, and the traffic API gives only daily totals (`count`, `uniques`), so
+they cannot be taken out exactly. `/github` therefore shows three numbers per repo: **total** (GitHub), **ours** and
+**outside ≈**, labelled as an estimate, with a by-day table.
+
+- **Ours** is counted from this PC's Claude Code logs: `git clone`, `gh repo clone`, `claude plugin marketplace add`
+  (and the `/plugin` command) and `uv`/`pip` `git+https://github.com/...` installs of your tracked repos. `git
+  fetch`/`pull` with a URL, `marketplace update` and `plugin install` are counted too but not subtracted: GitHub
+  counts full clones, not fetches.
+- **Outside ≈ total − ours.** Outside cloners ≈ unique cloners − 1 on a day you cloned (this PC is one cloner).
+- A day with many clones from few cloners (≥ 20 clones and ≥ 5 per cloner) is flagged as likely a bot or automation.
+- Only `(UTC day, owner/name, kind, count)` is stored, in moni_token's own `usage.db`; the command is matched in
+  memory and dropped, and any repo that is not one of yours is never stored. Mnemento is not changed.
+- The count updates when `/github` is opened and before each daily run; `moni-token gh-traffic own-clones` runs it by
+  hand and prints the table (the first run reads all logs once, about a minute).
+- **Known gaps:** clones made outside Claude Code (a plain terminal, an IDE, another PC) are not seen, and your CI
+  and other machines count as outside. A `git pull` that names no URL cannot be tied to a repo. The facts, the
+  14-day comparison and the reasoning are in [ADR-0011](docs/adr/0011-own-clones-estimate.md).
 
 ## Try it without your own data
 

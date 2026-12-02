@@ -108,10 +108,12 @@ def build_data(con: sqlite3.Connection, now_ms: int, days: int = 7, lang: str = 
     except (OSError, ValueError):
         seen = None
     from . import cloud   # issue #18: the static file shows values only; the server adds the settings form
-    from .settings import load_cloud_params
+    from . import gh_traffic   # issue #20: the GitHub traffic switch, same pattern
+    from .settings import load_cloud_params, load_gh_traffic_params
     return dict(generated=now_ms, start=start, end=now_ms, five_hour=fh, seven_day=sd, events=events, statusline=seen,
                 digest=dg, chunks=ch, header=header(con, now_ms, lang=lang),
-                cloud=cloud.view(load_cloud_params(), now_ms, served=False))
+                cloud=cloud.view(load_cloud_params(), now_ms, served=False),
+                gh=gh_traffic.view(load_gh_traffic_params(), served=False))
 
 
 def render(data: dict, map_base: str = MAP_BASE, lang: str = "ko") -> str:
@@ -119,6 +121,7 @@ def render(data: dict, map_base: str = MAP_BASE, lang: str = "ko") -> str:
     return (fill(TEMPLATE, lang).replace("/*HEAD*/", head(t("p.title.usage", lang), USAGE_CSS, lang))
             .replace("/*SHELL*/", shell_html("usage", map_base, lang)).replace("/*UPLOT*/", uplot_js())
             .replace("/*CLOUDFORM*/", CLOUD_FORM_JS if (data.get("cloud") or {}).get("served") else "")
+            .replace("/*GHFORM*/", GH_FORM_JS if (data.get("gh") or {}).get("served") else "")
             .replace("/*DATA*/null", payload))
 
 
@@ -204,6 +207,8 @@ TEMPLATE = r"""/*HEAD*/<body>/*SHELL*/<main>
 <p class="note">[[p.u.events_note]]</p></div>
 <h2 id="cloud-h">[[p.c.h]] <span class="vd">[[p.c.k]]</span></h2>
 <div class="card" id="cloud"></div>
+<h2 id="gh-h">[[p.gh.h]] <span class="vd">[[p.gh.k]]</span></h2>
+<div class="card" id="gh"></div>
 </main>
 <script id="data" type="application/json">/*DATA*/null</script>
 <script>/*UPLOT*/</script>
@@ -344,8 +349,17 @@ function cloudCard(){const C=CL,box=$('#cloud');if(!C){box.innerHTML='';return}
  cloudForm(box,h,C,on)}
 /*CLOUDFORM*/
 cloudCard();
+// issue #20: GitHub traffic on/off, the same pattern as the AWS card
+let GHV=D.gh||null,GCK=null,GMSG=null;
+function ghCard(){const G=GHV,box=$('#gh');if(!G){box.innerHTML='';return}const on=G.enabled;
+ let h=`<div class="cl-top"><span class="cl-st${on?' on':''}">${on?T('p.c.on'):T('p.c.off')}</span><span>${on?T('p.gh.state_on',{link:'<a href="/github">/github</a>'}):T('p.gh.state_off')}</span></div><div class="k">${esc(G.last||'')}</div>`;
+ if(!G.served||typeof ghForm!=='function'){box.innerHTML=h+`<p class="note">${T('p.gh.static',{url:'<code>http://127.0.0.1:4990/usage</code>'})}</p>`;return}
+ ghForm(box,h,G,on)}
+/*GHFORM*/
+ghCard();
 draw();addEventListener('resize',()=>{clearTimeout(window._r);window._r=setTimeout(draw,120)});
 if(location.hash==='#cloud')$('#cloud-h').scrollIntoView();
+if(location.hash==='#gh')$('#gh-h').scrollIntoView();
 const hid=/^#event-(\d+)$/.exec(location.hash);if(hid)openEvent(+hid[1],true);
 </script></body></html>"""
 
@@ -378,4 +392,26 @@ CLOUD_FORM_JS = r"""function cloudForm(box,h,C,on){
   if(s===200){Object.assign(FV,CL.settings);MSG=[T('p.c.saved'),false]}else MSG=[T('p.c.refused',{e:errText(s,j)}),true];cloudCard()};
  $('#cl-toggle').onclick=()=>save(on?{enabled:false}:Object.assign({enabled:true},FV));
  if($('#cl-save'))$('#cl-save').onclick=()=>save(Object.assign({},FV))}
+"""
+
+# issue #20: the GitHub traffic switch; served page only, like CLOUD_FORM_JS
+GH_FORM_JS = r"""function ghForm(box,h,G,on){
+ const ck=G.check,okNow=ck&&ck.ok&&ck.matches;
+ h+=`<div class="cl-form"><button type="button" id="gh-check" class="pri">${T('p.c.b_check')}</button>`+
+  `<button type="button" id="gh-toggle"${on||okNow||(GCK&&GCK.ok)?'':' title="'+esc(T('p.c.need_check'))+'"'}>${on?T('p.c.b_off'):T('p.c.b_on')}</button></div>`;
+ h+=`<div class="cl-msg${GMSG&&GMSG[1]?' bad':''}" id="gh-msg">${GMSG?GMSG[0]:!on&&!okNow?T('p.c.need_check'):ck?T(ck.ok?'p.c.passed':'p.c.failed',{t:fmtDT(ck.at_ms)}):''}</div>`;
+ const steps=GCK?GCK.steps:(ck&&ck.matches?ck.steps:null);
+ if(steps)h+=`<ul class="cl-steps">${steps.map(s=>{const m=s.ok===true?['ok','OK']:s.id==='enabled'?['na','—']:['no','FAIL'];
+  return `<li><span class="m ${m[0]}">${m[1]}</span>${T('p.gh.s_'+s.id)}${s.code?` · <span class="mono">${esc(s.code)}</span>`:''}</li>`}).join('')}</ul>`;
+ h+=`<details class="cl-guide"${on?'':' open'}><summary>${T('p.gh.g_h')}</summary><ol><li>${T('p.gh.g1')}</li><li>${T('p.gh.g2')}</li><li>${T('p.gh.g3')}</li><li>${T('p.gh.g4')}</li></ol></details>`;
+ box.innerHTML=h;
+ const busy=t=>{GMSG=[t,false];$('#gh-msg').textContent=t;$('#gh').querySelectorAll('button').forEach(b=>b.disabled=true)};
+ const errText=(s,j)=>j.error==='check_first'?T('p.c.e.check_first'):j.error==='fields'?T('p.c.e.fields',{f:esc((j.fields||[]).join(', '))}):T('p.c.e.http',{s});
+ const post=async(path,body)=>{try{const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Moni-Token':GHV.token},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({}));if(j.view)GHV=j.view;return [r.status,j]}catch(e){return [0,{}]}};
+ $('#gh-check').onclick=async()=>{busy(T('p.gh.checking'));const [s,j]=await post('/api/gh/check',{});
+  if(s===200){GCK=j.check;GMSG=[T(GCK.ok?'p.c.passed':'p.c.failed',{t:fmtDT(GHV.check&&GHV.check.at_ms||Date.now())}),!GCK.ok]}else GMSG=[T('p.c.refused',{e:errText(s,j)}),true];ghCard()};
+ $('#gh-toggle').onclick=async()=>{busy(T('p.c.saving'));const [s,j]=await post('/api/gh/settings',{enabled:!on});
+  GMSG=s===200?[T('p.c.saved'),false]:[T('p.c.refused',{e:errText(s,j)}),true];ghCard();
+  if(s===200)setTimeout(()=>location.reload(),600)}}   // the top bar's /github link follows the switch
 """

@@ -71,7 +71,8 @@ def test_only_gh_traffic_py_may_name_the_gh_cli():
         if f.name != "gh_traffic.py":
             assert "/traffic/" not in text and '"repo", "list"' not in text, f.name
         for llm_path in ("ingest_preview", "ingest_apply", "Keeper", "keeper", "record_series", "ClaudeCLIAdapter"):
-            assert llm_path not in text or f.name not in ("gh_traffic.py", "mnemento_writer.py", "ghpage.py"), \
+            assert llm_path not in text or f.name not in ("gh_traffic.py", "mnemento_writer.py", "ghpage.py",
+                                                          "ownclones.py"), \
                 (f.name, llm_path)
     tree = ast.parse((SRC / "mnemento_writer.py").read_text(encoding="utf-8"))
     mods = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | \

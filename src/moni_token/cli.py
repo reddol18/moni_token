@@ -108,7 +108,10 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("gh-traffic", help="GitHub repo traffic into Mnemento, once a day (opt-in, read-only gh calls; "
                                           "ADR-0010): `check` writes nothing, `collect` writes one run, `status` calls "
                                           "nothing")
-    p.add_argument("action", choices=["check", "collect", "status", "install-task", "uninstall-task"])
+    p.add_argument("action", choices=["check", "collect", "status", "install-task", "uninstall-task", "enable",
+                                      "disable", "own-clones"],
+                   help="enable runs check first; disable keeps the data stored in Mnemento; own-clones counts this "
+                        "PC's own clones of your repos from the Claude Code logs (issue #20)")
     p.add_argument("--dry-run", action="store_true", help="collect: fetch and print the rows, write nothing")
     p.add_argument("--at", default="09:00", help="install-task: daily start time HH:MM (local)")
     p.add_argument("--no-battery", action="store_true", help="install-task: don't run while on battery")
@@ -371,8 +374,30 @@ def gh_traffic_main(a) -> int:
         print(f"gh-traffic: {'on' if p.enabled else 'off'}")
         print(g.status_line(g.load_state()))
         return 0
-    if a.action == "check":
+    if a.action == "disable":
+        from .settings import set_gh_traffic_enabled
+        set_gh_traffic_enabled(False)
+        print("gh-traffic: off. The daily task now skips its run; data already stored in Mnemento is kept.")
+        return 0
+    if a.action == "own-clones":
+        if not p.enabled:
+            print("gh-traffic is off ([gh_traffic] enabled = false); nothing ran")
+            return 0
+        s = g.scan_own_clones(p, a.db, a.projects)
+        print(f"own clones: {s['files']} log files ({s['read']} read), {s['new']} new of {s['hits']} matches")
+        from .db import connect
+        from .ownclones import load
+        con = connect(a.db or config.db_path())
+        try:
+            rows = load(con)
+        finally:
+            con.close()
+        for (day, repo), kinds in sorted(rows.items()):
+            print(f"  {day}  {repo:<40} " + ", ".join(f"{k} {n}" for k, n in sorted(kinds.items())))
+        return 0
+    if a.action in ("check", "enable"):
         r = g.check(p)
+        g.save_check(p, r, now_ms())
         for s in r["steps"]:
             mark = "OK  " if s["ok"] else ("--  " if s["id"] == "enabled" else "FAIL")
             v = s.get("value")
@@ -383,7 +408,19 @@ def gh_traffic_main(a) -> int:
             print(f"{mark} {s['id']}" + (f": {v}" if v else "") + (f"  [{s['code']}]" if s["code"] else ""))
         print(f"gh calls made: {r['calls']} (nothing written)")
         print("check passed" if r["ok"] else "check failed: fix the FAIL lines (see README, GitHub traffic)")
+        if a.action == "enable":
+            if not r["ok"]:
+                print("gh-traffic stays off")
+                return 1
+            from .settings import set_gh_traffic_enabled
+            set_gh_traffic_enabled(True)
+            print("gh-traffic: on. Schedule the daily run with `moni-token gh-traffic install-task` if not done yet.")
         return 0 if r["ok"] else 1
+    if p.enabled and not a.dry_run:   # issue #20: our own clones first (local, no network)
+        try:
+            g.scan_own_clones(p, a.db, a.projects)
+        except Exception:
+            pass
     r = g.collect(p, now_ms(), dry_run=a.dry_run)
     if a.dry_run and r.get("ok"):
         for typ, rows in r["rows"].items():

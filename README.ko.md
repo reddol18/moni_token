@@ -509,8 +509,12 @@ GitHub는 저장소 트래픽(조회, 클론, 유입 경로, 많이 본 페이�
 그래서 14일이 지나도 기록이 남고, 나중에 "pnu_api_mcp 출시 이후 주별 조회수"처럼 물어볼 수 있습니다.
 데이터는 상태줄이 아니라 별도 페이지 **http://127.0.0.1:4990/github**에서 봅니다.
 
-- **기본은 꺼짐.** 꺼져 있으면 `gh-traffic collect`(예약 작업 포함)는 프로세스를 하나도 띄우지 않고 바로 끝나며,
-  페이지는 켜는 방법만 보여 줍니다.
+- **기본은 꺼짐, 대시보드에서 켜고 끔.** 사용량 페이지(`/usage`)의 **GitHub 트래픽** 카드에 **점검**(`gh-traffic check`
+  실행, 쓰지 않음)과 **켜기 / 끄기**가 있습니다. AWS 비용처럼 점검을 통과해야 켤 수 있습니다. CLI도 같습니다:
+  `moni-token gh-traffic enable`(점검을 먼저 실행), `disable`. `config.toml`에서는 `[gh_traffic]`의 `enabled` 줄만
+  고치고 다른 키와 주석은 그대로 둡니다. 꺼져 있으면 `gh-traffic collect`(예약 작업 포함)는 프로세스를 하나도 띄우지
+  않고 바로 끝나며, `/github`는 짧은 안내만 보여 주고 상단 메뉴의 링크도 사라집니다. **Mnemento에 이미 저장된 데이터는
+  그대로 남습니다.**
 - **내 `gh` 로그인으로 읽기 전용 GitHub 호출만** 합니다. moni_token은 토큰을 저장하지 않고 로컬 데이터를 보내지 않습니다.
   실행할 수 있는 것은 `gh repo list --visibility public --source --no-archived`, `gh api repos/{owner}/{repo}`,
   `gh api repos/{owner}/{repo}/traffic/{views,clones,popular/referrers,popular/paths}`뿐이고, 나머지는 코드에서
@@ -558,6 +562,26 @@ moni-token gh-traffic status             # 마지막 실행 한 줄. 호출 없�
 한 줄 상태만 남깁니다. 읽을 수 없는 저장소(`Forbidden`)는 건너뛰고 나머지는 저장합니다.
 
 macOS나 Linux에서는 cron이나 launchd로 `moni-token gh-traffic collect`를 하루 한 번 실행하세요.
+
+### 내 클론 빼기 (추정)
+
+GitHub의 클론 수에는 내가 한 클론도 들어 있습니다. 트래픽 API는 하루 합계(`count`, `uniques`)만 주므로 정확히 뺄 수는
+없습니다. 그래서 `/github`는 저장소마다 **전체**(GitHub), **내 것**, **외부 ≈** 세 숫자를 추정 표시와 함께 보여 주고,
+날짜별 표도 둡니다.
+
+- **내 것**은 이 PC의 Claude Code 로그에서 셉니다: 추적 중인 내 저장소에 대한 `git clone`, `gh repo clone`,
+  `claude plugin marketplace add`(`/plugin` 명령 포함), `uv`/`pip`의 `git+https://github.com/...` 설치. URL을 적은
+  `git fetch`/`pull`, `marketplace update`, `plugin install`도 세지만 빼지는 않습니다. GitHub은 전체 클론만 세고
+  fetch는 세지 않기 때문입니다.
+- **외부 ≈ 전체 − 내 것.** 외부 클론한 사람 ≈ 고유 클론 수 − 1(내가 클론한 날, 이 PC를 한 명으로 봄).
+- 클론은 많은데 클론한 사람이 적은 날(클론 20회 이상, 1명당 5회 이상)은 봇·자동화 가능성으로 표시합니다.
+- 저장하는 것은 moni_token 자체 `usage.db`의 `(UTC 날짜, owner/name, 종류, 횟수)`뿐입니다. 명령은 메모리에서
+  맞춰 보고 버리며, 내 저장소가 아니면 저장하지 않습니다. Mnemento는 바꾸지 않습니다.
+- 집계는 `/github`를 열 때와 매일 실행 전에 갱신됩니다. `moni-token gh-traffic own-clones`로 직접 돌리고 표를 볼 수
+  있습니다(처음 한 번은 로그 전체를 읽어 1분쯤 걸림).
+- **알려진 빈틈:** Claude Code 밖에서 한 클론(일반 터미널, IDE, 다른 PC)은 보이지 않고, 내 CI와 다른 기기의 클론은
+  외부로 셉니다. URL 없이 한 `git pull`은 어느 저장소인지 알 수 없습니다. 확인한 사실, 14일 비교, 근거는
+  [ADR-0011](docs/adr/0011-own-clones-estimate.md)에 있습니다.
 
 ## 내 데이터 없이 써 보기
 

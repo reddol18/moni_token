@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .gh_traffic import TYPES, load_state, resolve_db, resolve_mnemento_python, status_line
 from .i18n import t
+from .ownclones import estimate
 from .settings import GhTrafficParams
 from .ui import head, shell_html
 
@@ -33,10 +34,11 @@ def _ro(db: str) -> sqlite3.Connection:
     return sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
 
 
-def build(p: GhTrafficParams, today: date, days: int = DAYS) -> dict:
-    """What the page shows. `state`: off | no_db | db_not_found | unreadable | not_registered | ok."""
+def build(p: GhTrafficParams, today: date, days: int = DAYS, own: dict | None = None) -> dict:
+    """What the page shows. `state`: off | no_db | db_not_found | unreadable | not_registered | ok.
+    `own` (issue #20): {(day, repo): {kind: count}} counted from the logs; None when there is none to show."""
     out = dict(enabled=p.enabled, state="off", repos=[], missing=[], mnemento=resolve_mnemento_python(p) is not None,
-               last=status_line(load_state()), days=days, today=today.isoformat())
+               last=status_line(load_state()), days=days, today=today.isoformat(), own=own is not None)
     if not p.enabled:
         return out
     db = resolve_db(p)
@@ -92,6 +94,19 @@ def build(p: GhTrafficParams, today: date, days: int = DAYS) -> dict:
                                                                    ("views", "view_uniques", "clones", "clone_uniques")}))
         r["views"] = sum(x["views"] for x in r["series"])
         r["clones"] = sum(x["clones"] for x in r["series"])
+        r["est"] = None
+        if own is not None:   # issue #20: total / ours / outside estimate, per day and summed
+            ests = []
+            for x in r["series"]:
+                kinds = own.get((x["day"], r["repo"]))
+                if not x["have"] and not kinds:
+                    continue
+                e = estimate(x["clones"], x["clone_uniques"], kinds)
+                if x["clones"] or e["activity"]:
+                    ests.append(dict(day=x["day"], clones=x["clones"], uniques=x["clone_uniques"], have=x["have"],
+                                     kinds=dict(kinds or {}), **e))
+            r["est"] = dict(days=ests, ours=sum(e["ours"] for e in ests), outside=sum(e["outside"] for e in ests),
+                            fetches=sum(e["activity"] - e["ours"] for e in ests), bot_days=sum(e["bot"] for e in ests))
         del r["days"]
     out["repos"] = sorted(repos.values(), key=lambda r: (-r["views"], r["repo"].lower()))
     return out
@@ -147,12 +162,37 @@ def _stats(s: dict | None, prev: dict | None, lang: str) -> str:
             f'{escape(t("p.g.as_of", lang, day=s.get("snapshot_on", "")))}</span></div>')
 
 
+def _own(r: dict, days: int, lang: str) -> str:
+    """issue #20: clones as GitHub counts them, ours from the logs, and the outside estimate."""
+    x = r.get("est")
+    if x is None:
+        return ""
+    e = lambda k, **kw: escape(t(k, lang, **kw))
+    head = (f'<div class="stats"><span><span class="k">{e("p.g.o.total", days=days)}</span> <b>{r["clones"]}</b></span>'
+            f'<span><span class="k">{e("p.g.o.ours")}</span> <b>{x["ours"]}</b></span>'
+            f'<span><span class="k">{e("p.g.o.outside")}</span> <b>≈ {x["outside"]}</b> '
+            f'<span class="badge">{e("p.g.o.est")}</span></span>'
+            + (f'<span class="k">{e("p.g.o.fetches", n=x["fetches"])}</span>' if x["fetches"] else "") + "</div>")
+    if not x["days"]:
+        return head
+    body = "".join(
+        f'<tr><td class="mono">{d["day"]}</td><td class="n">{d["clones"] if d["have"] else "—"}</td>'
+        f'<td class="n">{d["uniques"] if d["have"] else "—"}</td><td class="n">{d["ours"]}</td>'
+        f'<td class="n">≈ {d["outside"]}</td><td class="n">≈ {d["outside_uniques"]}</td>'
+        f'<td>{e("p.g.o.bot") if d["bot"] else ""}</td></tr>' for d in reversed(x["days"]))
+    return (head + f'<details><summary class="k">{e("p.g.o.by_day")}</summary><table><thead><tr>'
+            f'<th>{e("p.g.o.c_day")}</th><th class="n">{e("p.g.o.c_total")}</th><th class="n">{e("p.g.o.c_uniques")}</th>'
+            f'<th class="n">{e("p.g.o.c_ours")}</th><th class="n">{e("p.g.o.c_outside")}</th>'
+            f'<th class="n">{e("p.g.o.c_outside_u")}</th><th></th></tr></thead><tbody>{body}</tbody></table></details>')
+
+
 def render(data: dict, lang: str = "ko") -> str:
     e = lambda k, **kw: escape(t(k, lang, **kw))
     parts = [f'<h1>{e("p.g.h1")}</h1><p class="sub">{e("p.g.sub", days=data["days"])}</p>']
     st = data["state"]
     if st == "off":
-        parts.append(f'<div class="card note"><p><b>{e("p.g.off")}</b></p><p>{e("p.g.off_how")}</p>'
+        parts.append(f'<div class="card note"><p><b>{e("p.g.off")}</b></p><p>{e("p.g.off_kept")}</p>'
+                     f'<p><a href="/usage#gh">{e("p.g.off_switch")}</a></p><p>{e("p.g.off_how")}</p>'
                      f'<pre class="mono">[gh_traffic]\nenabled = true\nmnemento_db = "C:/Users/you/.mnemento/mnemento.db"\n'
                      f'mnemento_dir = "C:/path/to/mnemento"</pre><p class="k">{e("p.g.off_more")}</p></div>')
     elif st != "ok":
@@ -164,6 +204,9 @@ def render(data: dict, lang: str = "ko") -> str:
     if data["enabled"]:
         parts.append(f'<p class="k">{escape(data["last"])}</p>')
     if st in ("ok", "not_registered"):
+        parts.append(f'<div class="card"><p><b>{e("p.g.o.h")}</b> <span class="badge">{e("p.g.o.est")}</span></p>'
+                     f'<p class="k">{e("p.g.o.method")}</p><p class="k">{e("p.g.o.gaps")}</p>'
+                     + ("" if data["own"] else f'<p class="k">{e("p.g.o.none")}</p>') + "</div>")
         if not data["repos"]:
             parts.append(f'<div class="card"><p class="empty">{e("p.g.empty")}</p></div>')
         for r in data["repos"]:
@@ -174,6 +217,7 @@ def render(data: dict, lang: str = "ko") -> str:
                 f'<div class="card">{_stats(r["stats"], r["prev_stats"], lang)}'
                 f'<div class="lg"><span><i style="background:var(--s1)"></i>{e("p.g.views")}</span>'
                 f'<span><i style="background:var(--s2)"></i>{e("p.g.clones")}</span></div>{_bars(r["series"], lang)}'
+                f'{_own(r, data["days"], lang)}'
                 f'<div class="cols"><div><h3 class="k">{e("p.g.h_ref")}{snap}</h3>{_table(r["referrers"], "referrer", lang)}</div>'
                 f'<div><h3 class="k">{e("p.g.h_path")}{snap}</h3>{_table(r["paths"], "path", lang)}</div></div></div></section>')
     return (head(t("p.title.github", lang), CSS, lang) + "<body>" + shell_html("github", "", lang)
