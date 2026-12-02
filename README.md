@@ -533,8 +533,9 @@ is shown on its own page, **http://127.0.0.1:4990/github**, never in the status 
   short note and the top bar has no link to it. **Data already stored in Mnemento is kept.**
 - **Read-only GitHub calls through your own `gh` login**; moni_token stores no token and sends no local data. Only
   `gh repo list --visibility public --source --no-archived`, `gh api repos/{owner}/{repo}` and
-  `gh api repos/{owner}/{repo}/traffic/{views,clones,popular/referrers,popular/paths}` can run; anything else is
-  refused in code. That is 5 calls per repo and one list call per day.
+  `gh api repos/{owner}/{repo}/traffic/{views,clones,popular/referrers,popular/paths}` and
+  `gh api "repos/{owner}/{repo}/commits?since=<day>T00:00:00Z&per_page=100"` (a 2nd/3rd page only when the page before
+  is full) can run; anything else is refused in code. That is 6 calls per repo and one list call per day.
 - **No LLM.** Rows are written with Mnemento's deterministic series API (`mnemento.series.ingest`), not with its
   text-ingest or `record` tools. Re-fetched days update the same point, so a second run the same day changes nothing,
   and a missed day is filled on the next run as long as it is within the 14 days.
@@ -589,6 +590,11 @@ they cannot be taken out exactly. `/github` therefore shows three numbers per re
   (and the `/plugin` command) and `uv`/`pip` `git+https://github.com/...` installs of your tracked repos. `git
   fetch`/`pull` with a URL, `marketplace update` and `plugin install` are counted too but not subtracted: GitHub
   counts full clones, not fetches.
+- **Remote sessions** (Claude Code on the web, claude.ai/code) clone the repo in Anthropic's cloud, so they are not in
+  this PC's logs. They are found from the commits list (below): a commit's `Claude-Session:
+  https://claude.ai/code/session_…` trailer names the session that made it, and this PC's logs record which sessions
+  are local. A session that is not local counts as one clone of that repo (kind `remote_session`), on the UTC day of
+  its first commit, once. Only a truncated hash of the session id is kept.
 - **Outside ≈ total − ours.** Outside cloners ≈ unique cloners − 1 on a day you cloned (this PC is one cloner).
 - A day with many clones from few cloners (≥ 20 clones and ≥ 5 per cloner) is flagged as likely a bot or automation.
 - Only `(UTC day, owner/name, kind, count)` is stored, in moni_token's own `usage.db`; the command is matched in
@@ -596,8 +602,25 @@ they cannot be taken out exactly. `/github` therefore shows three numbers per re
 - The count updates when `/github` is opened and before each daily run; `moni-token gh-traffic own-clones` runs it by
   hand and prints the table (the first run reads all logs once, about a minute).
 - **Known gaps:** clones made outside Claude Code (a plain terminal, an IDE, another PC) are not seen, and your CI
-  and other machines count as outside. A `git pull` that names no URL cannot be tied to a repo. The facts, the
-  14-day comparison and the reasoning are in [ADR-0011](docs/adr/0011-own-clones-estimate.md).
+  counts as outside. A `git pull` that names no URL cannot be tied to a repo. A remote session is seen only if one of
+  its commits reaches the default branch with the trailer: an unmerged `claude/*` branch, a session that never
+  committed, or a squash merge that drops the trailer is missed, and a session that re-cloned counts once. The facts,
+  the 14-day comparison and the reasoning are in [ADR-0011](docs/adr/0011-own-clones-estimate.md) and
+  [ADR-0012](docs/adr/0012-commit-days-and-remote-sessions.md).
+
+### Commit days next to the clone spikes
+
+Clones often far exceed views, likely from automated cloners that re-clone after each push. To check that, each
+repo's daily chart on `/github` has a row of marks under the bars for the days with commits on the default branch
+(commit days stand in for push days), and one template line labelled **observation**: "N of M clone spikes came within
+1 day after a push".
+
+- **Spike:** a collected day with at least `max(10, 2 × the repo's median clones per day)` clones over the page's 30
+  days. **Within 1 day after a push:** the repo has a commit (committer date, UTC) on the spike day or the day before.
+  Spikes whose window reaches before the commit data are left out. It shows a coincidence in time, not a cause.
+- The daily run reads the commits list once per repo: since 14 days back the first time, then since the last fetch
+  day minus 2 days. Only commits per UTC day per repo are stored, in moni_token's own `usage.db` (`gh_commits`); SHAs,
+  messages and authors are dropped in memory.
 
 ## Try it without your own data
 

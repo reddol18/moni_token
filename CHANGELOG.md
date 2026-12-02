@@ -16,6 +16,10 @@
   reads views, clones, top referrers, popular pages and star/fork counts of your public repos once a day with
   read-only `gh` calls, and keeps them in Mnemento as series beyond GitHub's 14 days. Shown on the new `/github` page
   (`open github`), never in the status line ([ADR-0010](docs/adr/0010-github-traffic-into-mnemento.md)).
+- `/github` marks commit days under each repo's daily clones and adds an observation line, "N of M clone spikes came
+  within 1 day after a push". One more read-only call per repo and day (`gh api repos/{o}/{r}/commits`); only commits
+  per day are kept. Clones by your Claude Code remote sessions, found from the commits' `Claude-Session:` trailers,
+  now count as yours ([ADR-0012](docs/adr/0012-commit-days-and-remote-sessions.md)).
 
 ## 0.2.0 and earlier
 

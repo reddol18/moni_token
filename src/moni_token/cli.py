@@ -427,6 +427,9 @@ def gh_traffic_main(a) -> int:
             print(f"== {typ}: {len(rows)} rows")
             for row in rows:
                 print("  " + json.dumps(row, ensure_ascii=False))
+        print(f"== commits (day counts only): {len(r.get('commits') or {})} repos")
+        for repo, c in sorted((r.get("commits") or {}).items()):
+            print(f"  {repo}: {c['commits']} commits on {c['days']} days, {c['sessions']} Claude session trailer(s)")
         for repo, code in (r.get("repo_errors") or {}).items():
             print(f"  skipped {repo}: {code}")
         print(f"dry run: {r['repos']} repos, {r['calls']} gh calls, nothing written")

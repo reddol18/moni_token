@@ -517,8 +517,9 @@ GitHub는 저장소 트래픽(조회, 클론, 유입 경로, 많이 본 페이�
   그대로 남습니다.**
 - **내 `gh` 로그인으로 읽기 전용 GitHub 호출만** 합니다. moni_token은 토큰을 저장하지 않고 로컬 데이터를 보내지 않습니다.
   실행할 수 있는 것은 `gh repo list --visibility public --source --no-archived`, `gh api repos/{owner}/{repo}`,
-  `gh api repos/{owner}/{repo}/traffic/{views,clones,popular/referrers,popular/paths}`뿐이고, 나머지는 코드에서
-  거부합니다. 하루에 저장소당 5회, 목록 1회입니다.
+  `gh api repos/{owner}/{repo}/traffic/{views,clones,popular/referrers,popular/paths}`,
+  `gh api "repos/{owner}/{repo}/commits?since=<날짜>T00:00:00Z&per_page=100"`(앞 쪽이 꽉 찼을 때만 2·3쪽)뿐이고,
+  나머지는 코드에서 거부합니다. 하루에 저장소당 6회, 목록 1회입니다.
 - **LLM 없음.** Mnemento의 결정론적 시계열 API(`mnemento.series.ingest`)로 씁니다. 텍스트 입력(ingest)이나 `record`
   도구는 쓰지 않습니다. 다시 받은 날짜는 같은 점을 갱신하므로 같은 날 두 번 돌려도 바뀌는 것이 없고, 빠진 날은 14일
   안이면 다음 실행 때 채워집니다.
@@ -573,15 +574,34 @@ GitHub의 클론 수에는 내가 한 클론도 들어 있습니다. 트래픽 A
   `claude plugin marketplace add`(`/plugin` 명령 포함), `uv`/`pip`의 `git+https://github.com/...` 설치. URL을 적은
   `git fetch`/`pull`, `marketplace update`, `plugin install`도 세지만 빼지는 않습니다. GitHub은 전체 클론만 세고
   fetch는 세지 않기 때문입니다.
+- **원격 세션**(웹의 Claude Code, claude.ai/code)은 Anthropic 클라우드에서 저장소를 클론하므로 이 PC의 로그에 없습니다.
+  아래 커밋 목록에서 찾습니다. 커밋의 `Claude-Session: https://claude.ai/code/session_…` 트레일러가 그 커밋을 만든
+  세션을 가리키고, 이 PC의 로그에는 어느 세션이 로컬인지 남아 있습니다. 로컬이 아닌 세션은 그 저장소의 클론 1회(종류
+  `remote_session`)로, 그 세션의 첫 커밋 UTC 날짜에 한 번만 셉니다. 세션 id는 잘라 낸 해시만 저장합니다.
 - **외부 ≈ 전체 − 내 것.** 외부 클론한 사람 ≈ 고유 클론 수 − 1(내가 클론한 날, 이 PC를 한 명으로 봄).
 - 클론은 많은데 클론한 사람이 적은 날(클론 20회 이상, 1명당 5회 이상)은 봇·자동화 가능성으로 표시합니다.
 - 저장하는 것은 moni_token 자체 `usage.db`의 `(UTC 날짜, owner/name, 종류, 횟수)`뿐입니다. 명령은 메모리에서
   맞춰 보고 버리며, 내 저장소가 아니면 저장하지 않습니다. Mnemento는 바꾸지 않습니다.
 - 집계는 `/github`를 열 때와 매일 실행 전에 갱신됩니다. `moni-token gh-traffic own-clones`로 직접 돌리고 표를 볼 수
   있습니다(처음 한 번은 로그 전체를 읽어 1분쯤 걸림).
-- **알려진 빈틈:** Claude Code 밖에서 한 클론(일반 터미널, IDE, 다른 PC)은 보이지 않고, 내 CI와 다른 기기의 클론은
-  외부로 셉니다. URL 없이 한 `git pull`은 어느 저장소인지 알 수 없습니다. 확인한 사실, 14일 비교, 근거는
-  [ADR-0011](docs/adr/0011-own-clones-estimate.md)에 있습니다.
+- **알려진 빈틈:** Claude Code 밖에서 한 클론(일반 터미널, IDE, 다른 PC)은 보이지 않고, 내 CI는 외부로 셉니다. URL
+  없이 한 `git pull`은 어느 저장소인지 알 수 없습니다. 원격 세션은 트레일러가 달린 커밋이 기본 브랜치에 들어와야
+  보입니다. 병합하지 않은 `claude/*` 브랜치, 커밋하지 않은 세션, 트레일러가 빠진 스쿼시 병합은 놓치고, 다시 클론한
+  세션도 한 번만 셉니다. 확인한 사실, 14일 비교, 근거는 [ADR-0011](docs/adr/0011-own-clones-estimate.md)과
+  [ADR-0012](docs/adr/0012-commit-days-and-remote-sessions.md)에 있습니다.
+
+### 클론 급증 옆에 커밋한 날
+
+클론이 조회보다 훨씬 많은 것은 푸시마다 다시 클론하는 자동 수집기 때문일 수 있습니다. 이를 확인하도록 `/github`의
+저장소별 일별 차트 막대 아래에 기본 브랜치에 커밋이 있던 날을 표시하고(커밋한 날을 푸시한 날로 봄), **관찰** 표시를 단
+템플릿 문장 한 줄을 둡니다: "클론 급증 M번 중 N번이 푸시 후 1일 안에 왔습니다".
+
+- **급증:** 페이지의 30일 중 수집된 날로, 클론이 `max(10, 2 × 이 저장소 하루 클론 중앙값)` 이상인 날. **푸시 후 1일
+  안:** 급증한 날이나 그 전날(UTC, 커미터 날짜)에 커밋이 있음. 판단 구간이 커밋 데이터보다 앞서는 급증은 뺍니다. 시기가
+  겹친다는 것만 보여 줄 뿐 원인은 아닙니다.
+- 매일 실행이 저장소마다 커밋 목록을 한 번 읽습니다. 처음은 14일 전부터, 이후는 마지막으로 받은 날의 2일 전부터.
+  저장하는 것은 저장소별 UTC 날짜당 커밋 수뿐이며(moni_token 자체 `usage.db`의 `gh_commits`), SHA·메시지·작성자는
+  메모리에서 버립니다.
 
 ## 내 데이터 없이 써 보기
 

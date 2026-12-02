@@ -43,12 +43,13 @@
 | `gh repo list` | 플래그는 `--visibility public`(필수), `--source`, `--no-archived`, `--json nameWithOwner`, `--limit N`만, 각각 한 번 |
 | `gh api repos/{owner}/{name}` | 인자는 경로 하나뿐 |
 | `gh api repos/{owner}/{name}/traffic/{views\|clones\|popular/referrers\|popular/paths}` | 인자는 경로 하나뿐 |
+| `gh api repos/{owner}/{name}/commits?since=YYYY-MM-DDT00:00:00Z&per_page=100[&page=2\|3]` | **2026-12-03 사용자 승인으로 추가**(issue https://github.com/reddol18/moni_token/issues/21, [ADR-0012](0012-commit-days-and-remote-sessions.md)). 인자는 경로 하나뿐, 쿼리는 이 모양 그대로(UTC 자정의 실제 날짜, `per_page=100`, 2·3쪽만). `sha`·`author` 등 다른 매개변수 금지 |
 
-- `-X`/`--method`, `-f`/`-F`, `--input`, `-H`, 쿼리 문자열(`?`), 다른 경로(`user`, `graphql`, `issues` 등), `gh auth`,
+- `-X`/`--method`, `-f`/`-F`, `--input`, `-H`, (커밋 경로의 위 모양 밖의) 쿼리 문자열(`?`), 다른 경로(`user`, `graphql`, `issues` 등), `gh auth`,
   `gh repo view/delete` 등은 모두 `NotAllowed`로 거부하고 프로세스를 띄우지 않는다. 저장소 이름은 GitHub 규칙의 안전한
   부분집합(`.`·`..` 금지)으로 검사한다.
 - 로그인 확인은 별도 `gh auth status`를 허용하지 않고 `gh repo list` 호출 자체로 한다(이슈의 허용 목록을 넓히지 않음).
-- 테스트가 `gh_traffic.py`의 AST에서 모든 `.call([...])` 지점(3곳)의 인자 모양과, `subprocess` 사용이 `_default_run` 한 곳뿐임을
+- 테스트가 `gh_traffic.py`의 AST에서 모든 `.call([...])` 지점(커밋 호출을 더해 4곳)의 인자 모양과, `subprocess` 사용이 `_default_run` 한 곳뿐임을
   검사한다. 다른 모듈에는 `/traffic/`, `"repo", "list"` 문자열이 없어야 한다(`test_no_llm`).
 
 ### 3. Mnemento 쓰기 — 결정론적 시계열 API만

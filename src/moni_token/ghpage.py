@@ -11,6 +11,7 @@ from html import escape
 from pathlib import Path
 
 from .gh_traffic import TYPES, load_state, resolve_db, resolve_mnemento_python, status_line
+from .ghcommits import PUSH_WINDOW_DAYS, SPIKE_FACTOR, SPIKE_MIN, spikes
 from .i18n import t
 from .ownclones import estimate
 from .settings import GhTrafficParams
@@ -26,7 +27,7 @@ border-radius:10px;padding:16px;margin-top:8px;min-width:0}.note{border-left:3px
 .repo h2{display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}.stats{display:flex;gap:18px;flex-wrap:wrap;margin:4px 0 10px}
 .stats b{font-size:18px}.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
 .lg{display:flex;gap:14px;color:var(--text-secondary);font-size:12px}.lg i{display:inline-block;width:10px;height:10px;
-margin-right:4px;vertical-align:-1px}.empty{color:var(--muted)}svg{display:block;max-width:100%}pre{white-space:pre-wrap}
+margin-right:4px;vertical-align:-1px}.obs{margin:6px 0 10px}.empty{color:var(--muted)}svg{display:block;max-width:100%}pre{white-space:pre-wrap}
 """
 
 
@@ -34,11 +35,14 @@ def _ro(db: str) -> sqlite3.Connection:
     return sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
 
 
-def build(p: GhTrafficParams, today: date, days: int = DAYS, own: dict | None = None) -> dict:
+def build(p: GhTrafficParams, today: date, days: int = DAYS, own: dict | None = None,
+          commits: dict | None = None) -> dict:
     """What the page shows. `state`: off | no_db | db_not_found | unreadable | not_registered | ok.
-    `own` (issue #20): {(day, repo): {kind: count}} counted from the logs; None when there is none to show."""
+    `own` (issue #20): {(day, repo): {kind: count}} counted from the logs; None when there is none to show.
+    `commits` (issue #21): `ghcommits.load` - commit days per repo and the days they cover; None when there are none."""
     out = dict(enabled=p.enabled, state="off", repos=[], missing=[], mnemento=resolve_mnemento_python(p) is not None,
-               last=status_line(load_state()), days=days, today=today.isoformat(), own=own is not None)
+               last=status_line(load_state()), days=days, today=today.isoformat(), own=own is not None,
+               commits=bool(commits and commits.get("covered")))
     if not p.enabled:
         return out
     db = resolve_db(p)
@@ -92,6 +96,12 @@ def build(p: GhTrafficParams, today: date, days: int = DAYS, own: dict | None = 
             v = r["days"].get(dd)
             r["series"].append(dict(day=dd, have=v is not None, **{m: (v or {}).get(m, 0) for m in
                                                                    ("views", "view_uniques", "clones", "clone_uniques")}))
+        cov = (commits or {}).get("covered", {}).get(r["repo"])
+        cdays = {d: n for (d, rp), n in (commits or {}).get("days", {}).items() if rp == r["repo"]}
+        for x in r["series"]:   # None: the commit data does not reach this day
+            x["commits"] = cdays.get(x["day"], 0) if cov is not None and x["day"] >= cov else None
+        r["push"] = spikes(r["series"], cdays, cov)
+        r["has_commits"] = any(x["commits"] is not None for x in r["series"])
         r["views"] = sum(x["views"] for x in r["series"])
         r["clones"] = sum(x["clones"] for x in r["series"])
         r["est"] = None
@@ -106,6 +116,7 @@ def build(p: GhTrafficParams, today: date, days: int = DAYS, own: dict | None = 
                     ests.append(dict(day=x["day"], clones=x["clones"], uniques=x["clone_uniques"], have=x["have"],
                                      kinds=dict(kinds or {}), **e))
             r["est"] = dict(days=ests, ours=sum(e["ours"] for e in ests), outside=sum(e["outside"] for e in ests),
+                            remote=sum(e["kinds"].get("remote_session", 0) for e in ests),
                             fetches=sum(e["activity"] - e["ours"] for e in ests), bot_days=sum(e["bot"] for e in ests))
         del r["days"]
     out["repos"] = sorted(repos.values(), key=lambda r: (-r["views"], r["repo"].lower()))
@@ -131,12 +142,39 @@ def _bars(series: list[dict], lang: str) -> str:
                      f'height="{vh:.1f}" fill="var(--s1)"/><rect x="{x0 + bw / 2:.1f}" y="{h - ch:.1f}" '
                      f'width="{bw / 2 - 1:.1f}" height="{ch:.1f}" fill="var(--s2)"/>'
                      f'<rect x="{x0:.1f}" y="0" width="{bw:.1f}" height="{h}" fill="transparent"/></g>')
+    # issue #21: a mark under each day with commits on the default branch; a dotted base where the data does not reach
+    row = 0
+    if any(x.get("commits") is not None for x in series):
+        row = 12
+        for i, x in enumerate(series):
+            c, cx = x.get("commits"), i * bw + bw / 2
+            if c:
+                tip = escape(t("p.g.c.tip", lang, day=x["day"], n=c))
+                parts.append(f'<g class="cm"><title>{tip}</title><rect x="{i * bw + 1:.1f}" y="{h + 3}" '
+                             f'width="{max(bw - 2, 1):.1f}" height="8" rx="2" fill="var(--s3)"/></g>')
+            elif c is None:
+                parts.append(f'<line x1="{cx - 1:.1f}" x2="{cx + 1:.1f}" y1="{h + 7}" y2="{h + 7}" '
+                             f'stroke="var(--muted)"/>')
     first, last = series[0]["day"], series[-1]["day"]
-    return (f'<svg viewBox="0 0 {w} {h + 16}" width="{w}" height="{h + 16}" role="img" '
+    return (f'<svg viewBox="0 0 {w} {h + 16 + row}" width="{w}" height="{h + 16 + row}" role="img" '
             f'aria-label="{escape(t("p.g.chart_aria", lang))}">{"".join(parts)}'
-            f'<text x="0" y="{h + 13}" font-size="11" fill="var(--muted)">{first}</text>'
-            f'<text x="{w}" y="{h + 13}" font-size="11" fill="var(--muted)" text-anchor="end">{last} '
+            f'<text x="0" y="{h + 13 + row}" font-size="11" fill="var(--muted)">{first}</text>'
+            f'<text x="{w}" y="{h + 13 + row}" font-size="11" fill="var(--muted)" text-anchor="end">{last} '
             f'(max {mx})</text></svg>')
+
+
+def _push_line(r: dict, lang: str) -> str:
+    """issue #21: the spike/push observation, a template line. Empty when the repo has no commit data."""
+    x = r.get("push")
+    if x is None:
+        return ""
+    e = lambda k, **kw: escape(t(k, lang, **kw))
+    text = (e("p.g.c.line", n=x["after"], m=x["spikes"], w=PUSH_WINDOW_DAYS) if x["spikes"]
+            else e("p.g.c.no_spikes"))
+    days = ", ".join(f'{s["day"]}{" ✓" if s["after_push"] else ""}' for s in x["days"])
+    return (f'<p class="obs"><span class="badge">{e("p.g.c.obs")}</span> {text} '
+            f'<span class="k">{e("p.g.c.def", t=x["threshold"], min=SPIKE_MIN, f=SPIKE_FACTOR)}'
+            + (f' · {escape(days)}' if days else "") + '</span></p>')
 
 
 def _table(rows: list[dict], field: str, lang: str) -> str:
@@ -169,8 +207,9 @@ def _own(r: dict, days: int, lang: str) -> str:
         return ""
     e = lambda k, **kw: escape(t(k, lang, **kw))
     head = (f'<div class="stats"><span><span class="k">{e("p.g.o.total", days=days)}</span> <b>{r["clones"]}</b></span>'
-            f'<span><span class="k">{e("p.g.o.ours")}</span> <b>{x["ours"]}</b></span>'
-            f'<span><span class="k">{e("p.g.o.outside")}</span> <b>≈ {x["outside"]}</b> '
+            f'<span><span class="k">{e("p.g.o.ours")}</span> <b>{x["ours"]}</b>'
+            + (f' <span class="k">{e("p.g.o.remote", n=x["remote"])}</span>' if x.get("remote") else "") + '</span>'
+            + f'<span><span class="k">{e("p.g.o.outside")}</span> <b>≈ {x["outside"]}</b> '
             f'<span class="badge">{e("p.g.o.est")}</span></span>'
             + (f'<span class="k">{e("p.g.o.fetches", n=x["fetches"])}</span>' if x["fetches"] else "") + "</div>")
     if not x["days"]:
@@ -216,7 +255,9 @@ def render(data: dict, lang: str = "ko") -> str:
                 f'{e("p.g.totals", days=data["days"], v=r["views"], c=r["clones"])}</span></h2>'
                 f'<div class="card">{_stats(r["stats"], r["prev_stats"], lang)}'
                 f'<div class="lg"><span><i style="background:var(--s1)"></i>{e("p.g.views")}</span>'
-                f'<span><i style="background:var(--s2)"></i>{e("p.g.clones")}</span></div>{_bars(r["series"], lang)}'
+                f'<span><i style="background:var(--s2)"></i>{e("p.g.clones")}</span>'
+                + (f'<span><i style="background:var(--s3)"></i>{e("p.g.c.legend")}</span>' if r["has_commits"]
+                   else "") + f'</div>{_bars(r["series"], lang)}{_push_line(r, lang)}'
                 f'{_own(r, data["days"], lang)}'
                 f'<div class="cols"><div><h3 class="k">{e("p.g.h_ref")}{snap}</h3>{_table(r["referrers"], "referrer", lang)}</div>'
                 f'<div><h3 class="k">{e("p.g.h_path")}{snap}</h3>{_table(r["paths"], "path", lang)}</div></div></div></section>')

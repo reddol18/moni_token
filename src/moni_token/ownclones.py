@@ -17,19 +17,28 @@ Kinds:
   plugin_update   `... marketplace update <name>`: the marketplace name, mapped when it equals one repo's name
   plugin_install  `... plugin install <plugin>@<marketplace>`: mapped the same way
   pip             `uv` / `uvx` / `pip` / `pipx` with a `git+https://github.com/...` requirement
+  remote_session  a Claude Code remote (cloud) session that committed to the repo (issue #21, ADR-0012): not counted
+                  here but by `ghcommits.store` from the commits' `Claude-Session:` trailers
 Which kinds GitHub counts as a clone is in ADR-0011; `SUBTRACT` holds them.
+
+The scan also notes which claude.ai sessions this PC's logs belong to (issue #21): the session id in the
+`remote_session_change` attachment and the `bridge_status` line. Only a truncated SHA-256 of the id is stored.
 """
+import hashlib
 import json
 import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-KINDS = ("clone", "fetch", "plugin_add", "plugin_update", "plugin_install", "pip")
+KINDS = ("clone", "fetch", "plugin_add", "plugin_update", "plugin_install", "pip", "remote_session")
 # GitHub counts full clones, not fetches (ADR-0011): a pull, a fetch and a marketplace update (a pull in the cached
 # clone) do not add to GitHub's count. A fresh marketplace add clones; uv/pip clone a git requirement into a cache.
-SUBTRACT = ("clone", "plugin_add", "pip")
+# A remote session clones the repo into its cloud container when it starts (ADR-0012).
+SUBTRACT = ("clone", "plugin_add", "pip", "remote_session")
 SHELL_TOOLS = ("Bash", "PowerShell")
+SESSION_RX = re.compile(r"\bsession_01[A-Za-z0-9]{20,40}\b")
+BACKFILL = "*backfilled"   # a row in cc_local_sessions: the logs were re-read once for session ids
 
 _URL = re.compile(r"(?:git\+)?(?:https?://|ssh://git@|git://|git@)?(?:www\.)?github\.com[:/]+"
                   r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9._-]{1,100})", re.I)
@@ -140,16 +149,38 @@ def hits_in_line(d: dict, known: Known) -> list[tuple[str, str, str, str]]:
     return out
 
 
+def session_hash(sid: str) -> str:
+    """A claude.ai session id is never stored, only this."""
+    return hashlib.sha256(sid.encode("ascii", "replace")).hexdigest()[:24]
+
+
+def local_session_ids(d: dict) -> list[str]:
+    """The claude.ai session id a local log line names in its two structured places (no text is searched)."""
+    url = None
+    if d.get("type") == "attachment" and isinstance(d.get("attachment"), dict):
+        if d["attachment"].get("type") == "remote_session_change":
+            url = d["attachment"].get("url")
+    elif d.get("type") == "system" and d.get("subtype") == "bridge_status":
+        url = d.get("url")
+    return SESSION_RX.findall(url) if isinstance(url, str) else []
+
+
 # cheap byte filters: most lines are skipped without being parsed
-_NEEDLES = (b"github.com", b"marketplace", b"plugin install", b"repo clone")
+_NEEDLES = (b"github.com", b"marketplace", b"plugin install", b"repo clone", b"remote_session_change", b"bridge_status")
 
 
 def scan(con: sqlite3.Connection, projects: Path, known: Known) -> dict:
     """Incremental, read-only pass over the logs. Returns counts of what it did (no content)."""
     from .collector import log_files   # the same file set the usage collector reads
-    stats = dict(files=0, read=0, hits=0, new=0)
+    stats = dict(files=0, read=0, hits=0, new=0, sessions=0)
     if not known or not projects.is_dir():
         return stats   # nothing to match against: leave the offsets alone so a later run still sees these lines
+    if not con.execute("SELECT 1 FROM cc_local_sessions WHERE h=?", (BACKFILL,)).fetchone():
+        # issue #21: files read before session ids were noted are read once more; own_clone_seen keeps the clone
+        # counts from doubling
+        con.execute("DELETE FROM own_clone_files")
+        con.execute("INSERT INTO cc_local_sessions VALUES (?)", (BACKFILL,))
+        con.commit()
     for path in log_files(projects):
         stats["files"] += 1
         try:
@@ -179,6 +210,9 @@ def scan(con: sqlite3.Connection, projects: Path, known: Known) -> dict:
                             stats["new"] += 1
                             con.execute("INSERT INTO own_clones VALUES (?,?,?,1) ON CONFLICT(day, repo, kind) "
                                         "DO UPDATE SET count = count + 1", (day, repo, kind))
+                    for sid in local_session_ids(d):
+                        stats["sessions"] += con.execute("INSERT OR IGNORE INTO cc_local_sessions VALUES (?)",
+                                                         (session_hash(sid),)).rowcount
                     del d
             con.execute("INSERT OR REPLACE INTO own_clone_files VALUES (?,?,?,?)",
                         (str(path), st.st_size, st.st_mtime, offset))

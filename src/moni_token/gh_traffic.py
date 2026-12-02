@@ -9,8 +9,12 @@ Only these `gh` calls may ever run (`guard`), all read-only GETs through the own
   - `gh repo list --visibility public --source --no-archived --json nameWithOwner --limit N`
   - `gh api repos/{owner}/{name}`
   - `gh api repos/{owner}/{name}/traffic/{views|clones|popular/referrers|popular/paths}`
-No method, field, header or query flag can be added: `gh api` with anything but the path is refused. moni_token stores
-no token and sends no local data. gh's own error text is never kept: only a code (`NotLoggedIn`, `Forbidden`, ...).
+  - `gh api repos/{owner}/{name}/commits?since=<YYYY-MM-DD>T00:00:00Z&per_page=100[&page=2|3]` (issue #21, ADR-0012,
+    owner's approval 2026-12-03): exactly this query, a day at UTC midnight, at most COMMIT_PAGES pages
+No method, field, header or flag can be added: `gh api` with anything but the path is refused, and only the commits
+path takes a query string. moni_token stores no token and sends no local data. gh's own error text is never kept: only
+a code (`NotLoggedIn`, `Forbidden`, ...). From the commits only the day counts and the remote-session hashes are kept
+(`ghcommits`); messages, SHAs and authors are dropped in memory.
 
 Writing goes through Mnemento's deterministic series API (`mnemento.series.ingest`, ADR-0016 of Mnemento), never an
 LLM path. Mnemento has its own dependencies, so moni_token (which has none) runs it in Mnemento's own interpreter:
@@ -33,6 +37,9 @@ from .settings import GhTrafficParams, load_gh_traffic_params, repo_name_ok
 TYPES = ("gh_repo_traffic", "gh_repo_referrer", "gh_repo_path", "gh_repo_stats")
 TRAFFIC = ("views", "clones", "popular/referrers", "popular/paths")
 API_RX = re.compile(r"repos/([^/]+/[^/]+?)(?:/traffic/(views|clones|popular/referrers|popular/paths))?")
+COMMIT_PAGES = 3   # 300 commits since the last fetch day minus the overlap: more is cut (and marked partial)
+COMMITS_RX = re.compile(r"repos/([^/?]+/[^/?]+?)/commits\?since=(\d{4}-\d{2}-\d{2})T00:00:00Z&per_page=100"
+                        r"(?:&page=([2-9]))?")
 LIST_FLAGS = {"--source": None, "--no-archived": None, "--visibility": re.compile(r"public"),
               "--json": re.compile(r"nameWithOwner"), "--limit": re.compile(r"[1-9][0-9]{0,2}")}
 TIMEOUT_S = 30
@@ -76,7 +83,18 @@ def guard(args: list[str]) -> str:
         m = API_RX.fullmatch(args[1])
         if m and repo_name_ok(m.group(1)):
             return "api"
+        m = COMMITS_RX.fullmatch(args[1])
+        if m and repo_name_ok(m.group(1)) and _iso_day(m.group(2)) and int(m.group(3) or 1) <= COMMIT_PAGES:
+            return "api"
     raise NotAllowed(" ".join(args[:2]))
+
+
+def _iso_day(s: str) -> bool:
+    try:
+        datetime.strptime(s, "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
 
 
 # --- finding gh (no process is started) --------------------------------------------------------------------------
@@ -116,6 +134,8 @@ def error_code(stderr) -> str:
         return "Forbidden"
     if "http 404" in s or "could not resolve to a repository" in s:
         return "NotFound"
+    if "http 409" in s:   # the commits list of a repo with no commits yet
+        return "Empty"
     if "error connecting" in s or "no such host" in s or "dial tcp" in s or "connection refused" in s:
         return "NoNetwork"
     return "Error"
@@ -173,6 +193,25 @@ def fetch_repo(gh: Gh, repo: str) -> dict:
     for t in TRAFFIC:
         out[t] = gh.call(["api", f"repos/{repo}/traffic/{t}"])
     return out
+
+
+def fetch_commits(gh: Gh, repo: str, since: str) -> tuple[list, bool]:
+    """The repo's default-branch commits since `since` (a UTC day), newest first. One call, a second and third page
+    only when the page before was full. Returns (items, truncated). Raises GhError."""
+    items: list = []
+    for page in range(1, COMMIT_PAGES + 1):
+        more = f"&page={page}" if page > 1 else ""
+        d = gh.call(["api", f"repos/{repo}/commits?since={since}T00:00:00Z&per_page=100{more}"])
+        if not isinstance(d, list):
+            raise GhError("BadOutput")
+        items += d
+        if len(d) < 100:
+            return items, False
+    return items, True
+
+
+def utc_today(now_ms: int) -> str:
+    return datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
 
 
 # --- responses -> Mnemento rows (pure) ----------------------------------------------------------------------------
@@ -415,6 +454,8 @@ def status_line(st: dict) -> str:
     errs = last.get("repo_errors") or {}
     return (f"gh-traffic {when}: {last.get('repos', 0)} repos, {last.get('calls', 0)} gh calls, "
             f"inserted {tot['inserted']}, updated {tot['updated']}, unchanged {tot['unchanged']}"
+            + (f", commits for {len(last['commits'])} repos" if last.get("commits") else "")
+            + (f", {last['remote_sessions_new']} new remote-session clone(s)" if last.get("remote_sessions_new") else "")
             + (f", {len(errs)} repo(s) failed" if errs else ""))
 
 
@@ -457,13 +498,21 @@ def check(p: GhTrafficParams, exe: list[str] | None = None, run=None) -> dict:
 
 
 def collect(p: GhTrafficParams | None = None, now_ms: int = 0, dry_run: bool = False, exe: list[str] | None = None,
-            run=None, writer_run=None) -> dict:
+            run=None, writer_run=None, usage_db=None) -> dict:
     """One daily run. Disabled (and not a dry run): returns at once and starts no process. A dry run fetches and
-    converts but writes nothing (no Mnemento, no state file)."""
+    converts but writes nothing (no Mnemento, no moni_token DB, no state file; commits since the first-run window)."""
     p = p or load_gh_traffic_params()
     if not p.enabled and not dry_run:
         return dict(ok=False, code="Disabled", calls=0)
-    res = _collect(p, now_ms, dry_run, exe, run, writer_run)
+    ucon = None
+    if not dry_run:   # issue #21: commit days and remote-session clones go to moni_token's own DB
+        from .db import connect
+        ucon = connect(usage_db or config.db_path())
+    try:
+        res = _collect(p, now_ms, dry_run, exe, run, writer_run, ucon)
+    finally:
+        if ucon is not None:
+            ucon.close()
     if not dry_run:
         st = load_state()
         st["last"] = {k: v for k, v in res.items() if k != "rows"}
@@ -474,7 +523,20 @@ def collect(p: GhTrafficParams | None = None, now_ms: int = 0, dry_run: bool = F
     return res
 
 
-def _collect(p, now_ms, dry_run, exe, run, writer_run) -> dict:
+def _commits(gh: Gh, repo: str, ucon, today: str) -> dict:
+    """One repo's commit fetch, converted (issue #21). Raises GhError; an empty repo is zero commits."""
+    from . import ghcommits
+    since = ghcommits.since_day(ghcommits.fetch_state(ucon, repo) if ucon is not None else None, today)
+    try:
+        items, truncated = fetch_commits(gh, repo, since)
+    except GhError as e:
+        if e.code != "Empty":
+            raise
+        items, truncated = [], False
+    return ghcommits.from_api(items, since, truncated)
+
+
+def _collect(p, now_ms, dry_run, exe, run, writer_run, ucon=None) -> dict:
     db, python = resolve_db(p), None
     if not dry_run:   # fail before calling GitHub when the write cannot happen
         if not db:
@@ -491,6 +553,8 @@ def _collect(p, now_ms, dry_run, exe, run, writer_run) -> dict:
     on = local_day(now_ms)
     rows: dict[str, list[dict]] = {t: [] for t in TYPES}
     errors: dict[str, str] = {}
+    commits: dict[str, dict] = {}
+    today = utc_today(now_ms)
     try:
         repos = list_repos(gh, p)
         for repo in repos:
@@ -503,9 +567,22 @@ def _collect(p, now_ms, dry_run, exe, run, writer_run) -> dict:
                 continue
             for t, rs in rows_for(repo, raw, on).items():
                 rows[t] += rs
+            try:
+                commits[repo] = _commits(gh, repo, ucon, today)
+            except GhError as e:
+                if e.code in ABORT:
+                    raise
+                errors[repo] = "commits:" + e.code   # the traffic rows are still written
     except GhError as e:
         return dict(ok=False, code=e.code, calls=gh.calls)
-    base = dict(repos=len(repos), calls=gh.calls, repo_errors=errors, counts={t: len(v) for t, v in rows.items()})
+    remote = 0
+    if ucon is not None:
+        from .ghcommits import store
+        for repo, c in commits.items():
+            remote += store(ucon, repo, c, today)
+    base = dict(repos=len(repos), calls=gh.calls, repo_errors=errors, counts={t: len(v) for t, v in rows.items()},
+                commits={repo: dict(days=len(c["days"]), commits=sum(c["days"].values()), sessions=len(c["sessions"]))
+                         for repo, c in commits.items()}, remote_sessions_new=remote)
     if not dry_run:   # issue #20: the own-clone counter matches only these repos
         st = load_state()
         st["repos"] = list(repos)

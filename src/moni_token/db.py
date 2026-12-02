@@ -163,9 +163,28 @@ CREATE TABLE IF NOT EXISTS forecast_snaps (
 CREATE TABLE IF NOT EXISTS own_clones (
     day TEXT NOT NULL,           -- UTC calendar day (GitHub's traffic days are UTC)
     repo TEXT NOT NULL,          -- owner/name, one of the owner's tracked repos
-    kind TEXT NOT NULL,          -- clone | fetch | plugin_add | plugin_update | plugin_install | pip
+    kind TEXT NOT NULL,          -- clone | fetch | plugin_add | plugin_update | plugin_install | pip | remote_session
     count INTEGER NOT NULL,
     PRIMARY KEY (day, repo, kind)
+);
+-- issue #21 (ADR-0012): commits per UTC day on each tracked repo's default branch, from `gh api repos/{o}/{r}/commits`.
+-- Only the day and the count: no SHA, message or author
+CREATE TABLE IF NOT EXISTS gh_commits (
+    day TEXT NOT NULL,           -- UTC calendar day of the committer date
+    repo TEXT NOT NULL,
+    commits INTEGER NOT NULL,
+    PRIMARY KEY (day, repo)
+);
+-- what the commit fetches cover: days from `covered_from` on are complete as of `fetched_on` (both UTC days)
+CREATE TABLE IF NOT EXISTS gh_commit_fetch (
+    repo TEXT PRIMARY KEY,
+    covered_from TEXT NOT NULL,
+    fetched_on TEXT NOT NULL
+);
+-- issue #21: claude.ai session ids this PC's logs belong to, as truncated SHA-256 hashes only. A commit whose
+-- `Claude-Session:` trailer names another session was made in a remote (cloud) session: kind remote_session above
+CREATE TABLE IF NOT EXISTS cc_local_sessions (
+    h TEXT PRIMARY KEY
 );
 -- the scan's own read position per log file, and the ids of tool calls already counted (a resumed session copies
 -- earlier lines into a new file); no content
@@ -188,7 +207,9 @@ PRESERVE = {"calib_manual": "1=1", "limit_obs": "source IN ('usage', 'manual')",
             "forecast_snaps": "1=1",
             # issue #20: Claude Code deletes old logs, so these counts may no longer be rebuildable; their offsets and
             # seen ids stay with them so a rebuild does not count the same lines twice
-            "own_clones": "1=1", "own_clone_files": "1=1", "own_clone_seen": "1=1"}
+            "own_clones": "1=1", "own_clone_files": "1=1", "own_clone_seen": "1=1",
+            # issue #21: GitHub keeps only what `since` reaches; the local session hashes outlive the deleted logs
+            "gh_commits": "1=1", "gh_commit_fetch": "1=1", "cc_local_sessions": "1=1"}
 
 
 def connect(path: Path | str) -> sqlite3.Connection:

@@ -78,6 +78,10 @@ class FakeGh:
                 return subprocess.CompletedProcess(cmd, 1, b"", err.encode())
         if key == "list":
             return subprocess.CompletedProcess(cmd, 0, json.dumps(LISTED).encode(), b"")
+        if "/commits?" in key:
+            repo = "/".join(key.removeprefix("repos/").split("/")[:2])
+            ans = self.answers.get((repo, "commits"), [])
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(ans).encode(), b"")
         repo = "/".join(key.removeprefix("repos/").split("/")[:2])
         rest = key.split("/traffic/")[1] if "/traffic/" in key else "repo"
         ans = self.answers.get((repo, rest)) or {"views": views(), "clones": clones(), "popular/referrers": REFERRERS,
@@ -130,7 +134,7 @@ def test_every_gh_call_site_in_the_code_is_on_the_allowlist():
     tree = ast.parse((SRC / "gh_traffic.py").read_text(encoding="utf-8"))
     sites = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
              and n.func.attr == "call"]
-    assert len(sites) == 3
+    assert len(sites) == 4   # repo list, repo, traffic, commits (issue #21)
     for n in sites:
         lst = n.args[0]
         assert isinstance(lst, ast.List), ast.dump(n)
@@ -224,7 +228,7 @@ def test_disabled_means_zero_subprocesses(home, monkeypatch):
 def test_dry_run_fetches_and_converts_but_writes_nothing(home):
     run = FakeGh()
     r = g.collect(GhTrafficParams(), NOW, dry_run=True, exe=["gh"], run=run)   # a dry run works while off
-    assert r["ok"] and r["repos"] == 2 and r["calls"] == 1 + 2 * 5 == len(run.calls)
+    assert r["ok"] and r["repos"] == 2 and r["calls"] == 1 + 2 * 6 == len(run.calls)   # 5 traffic + 1 commits
     assert r["counts"] == dict(gh_repo_traffic=6, gh_repo_referrer=4, gh_repo_path=4, gh_repo_stats=2)
     assert r["rows"]["gh_repo_stats"][0]["snapshot_on"] == g.local_day(NOW)
     assert not (home / "gh_traffic.json").exists()

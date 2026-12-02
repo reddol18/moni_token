@@ -178,19 +178,20 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
                 from . import ghpage
                 from .settings import load_gh_traffic_params
                 p = load_gh_traffic_params()
-                own = None
+                own = commits = None
                 if p.enabled:   # issue #20: our own clones, counted from the logs (incremental) and read back
-                    from . import gh_traffic, ownclones
+                    from . import gh_traffic, ghcommits, ownclones
                     try:
                         gh_traffic.scan_own_clones(p, db, projects)
                         con = connect(db)
                         try:
                             own = ownclones.load(con)
+                            commits = ghcommits.load(con)   # issue #21: stored by the daily run; no GitHub call here
                         finally:
                             con.close()
                     except Exception:   # the page still shows GitHub's numbers
-                        own = None
-                html = ghpage.render(ghpage.build(p, date.today(), own=own), lg)
+                        own = commits = None
+                html = ghpage.render(ghpage.build(p, date.today(), own=own, commits=commits), lg)
                 return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
             if u.path == "/api/state":
                 con = connect(db)
