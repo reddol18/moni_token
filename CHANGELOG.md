@@ -20,6 +20,12 @@
   within 1 day after a push". One more read-only call per repo and day (`gh api repos/{o}/{r}/commits`); only commits
   per day are kept. Clones by your Claude Code remote sessions, found from the commits' `Claude-Session:` trailers,
   now count as yours ([ADR-0012](docs/adr/0012-commit-days-and-remote-sessions.md)).
+- **Private repos on `/github` (opt-in).** `[gh_traffic] include_private = true` drops `--visibility public` from the
+  one `gh repo list` call, so your private repos (no forks, no archived ones) are collected too. They get a
+  **private** badge, and the page gets an **All / Public / Private** filter (`/github?vis=`). Default: off.
+- `/github` shows **open issues** (without PRs) and **open PRs** separately. Both come from the same list call
+  (`--json nameWithOwner,isPrivate,issues,pullRequests`) and go into a local table, `gh_repo_meta`. No extra call
+  ([ADR-0013](docs/adr/0013-private-repos-and-open-counts.md)).
 
 ## 0.2.0 and earlier
 

@@ -104,7 +104,7 @@ The core reads local logs only. The two add-ons below run only when you turn the
 | Add-on | Where it shows | What it does |
 |---|---|---|
 | [AWS cost](#optional-aws-cost-in-the-status-line) | status line, a card on the usage page | Month-to-date estimated charges and the forecast. Uses only three free AWS CLI calls; paid APIs are refused in code |
-| [GitHub traffic](#optional-github-traffic) | a separate `/github` page | Daily views and clones, top referrers and paths, stars and forks of your public repos, stored once a day in Mnemento so the history outlives GitHub's 14-day window |
+| [GitHub traffic](#optional-github-traffic) | a separate `/github` page | Daily views and clones, top referrers and paths, stars and forks of your public repos (private ones optional), stored once a day in Mnemento so the history outlives GitHub's 14-day window |
 
 ## How it differs from existing tools
 
@@ -521,7 +521,7 @@ no server and only shows the values and a note.
 ## Optional: GitHub traffic
 
 GitHub keeps repo traffic (views, clones, referrers, popular pages) for **14 days only**. Turned on, moni_token reads
-it once a day for your public repos and stores it in [Mnemento](https://github.com/reddol18/mnemento) as time series,
+it once a day for your public repos (and, with `include_private = true`, your private ones) and stores it in [Mnemento](https://github.com/reddol18/mnemento) as time series,
 so the history outlives the window and can be asked about later ("pnu_api_mcp views per week since launch"). The data
 is shown on its own page, **http://127.0.0.1:4990/github**, never in the status line.
 
@@ -532,10 +532,17 @@ is shown on its own page, **http://127.0.0.1:4990/github**, never in the status 
   `gh-traffic collect` (and the scheduled task) returns at once without starting any process, `/github` shows only a
   short note and the top bar has no link to it. **Data already stored in Mnemento is kept.**
 - **Read-only GitHub calls through your own `gh` login**; moni_token stores no token and sends no local data. Only
-  `gh repo list --visibility public --source --no-archived`, `gh api repos/{owner}/{repo}` and
+  `gh repo list --visibility public --source --no-archived --json nameWithOwner,isPrivate,issues,pullRequests`
+  (without `--visibility public` when `include_private = true`), `gh api repos/{owner}/{repo}` and
   `gh api repos/{owner}/{repo}/traffic/{views,clones,popular/referrers,popular/paths}` and
   `gh api "repos/{owner}/{repo}/commits?since=<day>T00:00:00Z&per_page=100"` (a 2nd/3rd page only when the page before
   is full) can run; anything else is refused in code. That is 6 calls per repo and one list call per day.
+- **Private repos (opt-in).** `include_private = true` under `[gh_traffic]` adds your private repos (no forks, no
+  archived repos). They get a small **private** badge on `/github`, and the page gets an **All / Public / Private**
+  filter. Their names and numbers stay local, like everything else
+  ([ADR-0013](docs/adr/0013-private-repos-and-open-counts.md)).
+- **Open issues and open PRs apart.** The list call also returns each repo's open issue and open PR counts, so
+  `/github` shows them separately (GitHub's `open_issues_count` mixes the two). No extra call.
 - **No LLM.** Rows are written with Mnemento's deterministic series API (`mnemento.series.ingest`), not with its
   text-ingest or `record` tools. Re-fetched days update the same point, so a second run the same day changes nothing,
   and a missed day is filled on the next run as long as it is within the 14 days.
@@ -559,6 +566,7 @@ mnemento_dir = "C:/path/to/mnemento"                 # a Mnemento checkout with 
 # exclude = ["old-repo"]                             # leave these out
 # gh_path = ""           # optional; else PATH, then the usual install folder
 # max_repos = 50
+# include_private = false   # true: your private repos too
 ```
 
 moni_token has no dependencies of its own, so it runs Mnemento in Mnemento's own interpreter and hands it the rows.

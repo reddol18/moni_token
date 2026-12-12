@@ -183,6 +183,15 @@ CREATE TABLE IF NOT EXISTS gh_commit_fetch (
 );
 -- issue #21: claude.ai session ids this PC's logs belong to, as truncated SHA-256 hashes only. A commit whose
 -- `Claude-Session:` trailer names another session was made in a remote (cloud) session: kind remote_session above
+-- ADR-0013: each listed repo's privacy and its open issue / open PR counts (issues without PRs), the latest
+-- `gh repo list` only. Numbers and the repo name; no titles
+CREATE TABLE IF NOT EXISTS gh_repo_meta (
+    repo TEXT PRIMARY KEY,
+    private INTEGER NOT NULL,    -- 1 = private repo
+    open_issues INTEGER,         -- open issues, PRs not included; NULL when gh gave no count
+    open_prs INTEGER,
+    snapshot_on TEXT NOT NULL    -- local day of the run
+);
 CREATE TABLE IF NOT EXISTS cc_local_sessions (
     h TEXT PRIMARY KEY
 );
@@ -209,7 +218,8 @@ PRESERVE = {"calib_manual": "1=1", "limit_obs": "source IN ('usage', 'manual')",
             # seen ids stay with them so a rebuild does not count the same lines twice
             "own_clones": "1=1", "own_clone_files": "1=1", "own_clone_seen": "1=1",
             # issue #21: GitHub keeps only what `since` reaches; the local session hashes outlive the deleted logs
-            "gh_commits": "1=1", "gh_commit_fetch": "1=1", "cc_local_sessions": "1=1"}
+            "gh_commits": "1=1", "gh_commit_fetch": "1=1", "cc_local_sessions": "1=1",
+            "gh_repo_meta": "1=1"}   # ADR-0013: cheap to refetch, kept so the page keeps its badges meanwhile
 
 
 def connect(path: Path | str) -> sqlite3.Connection:

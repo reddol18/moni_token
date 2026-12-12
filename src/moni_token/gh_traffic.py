@@ -1,12 +1,15 @@
 """GitHub repo traffic into Mnemento (issue #19, ADR-0010). Opt-in: off by default, and while off `collect` starts no
 process at all.
 
-GitHub keeps traffic for 14 days only. Once a day this reads, for each of the owner's public repos, the views, clones,
-top referrers, top paths and the star/fork/watcher counts, and writes them into Mnemento as series points, so the
-history outlives the 14-day window. Re-fetched days update the same point instead of adding one.
+GitHub keeps traffic for 14 days only. Once a day this reads, for each of the owner's public repos (and private ones
+with `include_private = true`, ADR-0013), the views, clones, top referrers, top paths and the star/fork/watcher counts,
+and writes them into Mnemento as series points, so the history outlives the 14-day window. Re-fetched days update the
+same point instead of adding one.
 
 Only these `gh` calls may ever run (`guard`), all read-only GETs through the owner's existing `gh` login:
-  - `gh repo list --visibility public --source --no-archived --json nameWithOwner --limit N`
+  - `gh repo list [--visibility public] --source --no-archived --json nameWithOwner,isPrivate,issues,pullRequests
+    --limit N`: with `--visibility public` unless `include_private = true` (ADR-0013, owner's approval 2026-12-12).
+    The same call also gives each repo's privacy and its open issue and open PR counts (`gh_repo_meta`)
   - `gh api repos/{owner}/{name}`
   - `gh api repos/{owner}/{name}/traffic/{views|clones|popular/referrers|popular/paths}`
   - `gh api repos/{owner}/{name}/commits?since=<YYYY-MM-DD>T00:00:00Z&per_page=100[&page=2|3]` (issue #21, ADR-0012,
@@ -40,8 +43,10 @@ API_RX = re.compile(r"repos/([^/]+/[^/]+?)(?:/traffic/(views|clones|popular/refe
 COMMIT_PAGES = 3   # 300 commits since the last fetch day minus the overlap: more is cut (and marked partial)
 COMMITS_RX = re.compile(r"repos/([^/?]+/[^/?]+?)/commits\?since=(\d{4}-\d{2}-\d{2})T00:00:00Z&per_page=100"
                         r"(?:&page=([2-9]))?")
+LIST_JSON = "nameWithOwner,isPrivate,issues,pullRequests"   # gh counts OPEN issues and OPEN PRs for these two
 LIST_FLAGS = {"--source": None, "--no-archived": None, "--visibility": re.compile(r"public"),
-              "--json": re.compile(r"nameWithOwner"), "--limit": re.compile(r"[1-9][0-9]{0,2}")}
+              "--json": re.compile(re.escape(LIST_JSON)), "--limit": re.compile(r"[1-9][0-9]{0,2}")}
+LIST_REQUIRED = {"--source", "--no-archived", "--json", "--limit"}   # `--visibility public` is the only optional one
 TIMEOUT_S = 30
 WRITER_TIMEOUT_S = 120
 WRITER = Path(__file__).with_name("mnemento_writer.py")
@@ -76,8 +81,8 @@ def guard(args: list[str]) -> str:
                     raise NotAllowed(f"repo list {flag}")
                 i += 1
             i += 1
-        if "--visibility" not in seen:   # never private repos (out of scope)
-            raise NotAllowed("repo list without --visibility public")
+        if not LIST_REQUIRED <= seen:   # never forks or archived repos; never another field or an unbounded list
+            raise NotAllowed("repo list without " + " ".join(sorted(LIST_REQUIRED - seen)))
         return "repo list"
     if len(args) == 2 and args[0] == "api":
         m = API_RX.fullmatch(args[1])
@@ -171,14 +176,49 @@ class Gh:
             raise GhError("BadOutput") from None
 
 
-def list_repos(gh: Gh, p: GhTrafficParams) -> list[str]:
-    """The owner's public, non-fork, non-archived repos, minus `exclude`, plus `repos`; at most `max_repos`."""
-    d = gh.call(["repo", "list", "--visibility", "public", "--source", "--no-archived", "--json", "nameWithOwner",
-                 "--limit", str(min(p.max_repos, 999))])
+def list_repos(gh: Gh, p: GhTrafficParams, meta: dict | None = None) -> list[str]:
+    """The owner's public (and with `include_private`, private) non-fork, non-archived repos, minus `exclude`, plus
+    `repos`; at most `max_repos`. `meta`, when given, is filled with `repo_meta` per listed repo."""
+    d = gh.call(["repo", "list", *(() if p.include_private else ("--visibility", "public")), "--source",
+                 "--no-archived", "--json", LIST_JSON, "--limit", str(min(p.max_repos, 999))])
     if not isinstance(d, list):
         raise GhError("BadOutput")
-    names = [x.get("nameWithOwner") for x in d if isinstance(x, dict)]
-    return pick_repos([n for n in names if repo_name_ok(n)], p)
+    names = []
+    for x in d:
+        if not isinstance(x, dict) or not repo_name_ok(x.get("nameWithOwner")):
+            continue
+        m = repo_meta(x)
+        if m["private"] and not p.include_private:   # never, as `--visibility public` was sent; kept as a second lock
+            continue
+        names.append(x["nameWithOwner"])
+        if meta is not None:
+            meta[x["nameWithOwner"]] = m
+    picked = pick_repos(names, p)
+    if meta is not None:
+        for k in [k for k in meta if k not in picked]:
+            del meta[k]
+    return picked
+
+
+def repo_meta(item: dict) -> dict:
+    """One `gh repo list` entry -> privacy and the open counts. gh asks GraphQL for `issues(states: OPEN)` and
+    `pullRequests(states: OPEN)`, so `issues` has no PRs in it (unlike the REST `open_issues_count`). A missing or
+    odd count is None; anything but `isPrivate: false` counts as private (never shown as public by mistake)."""
+    cnt = lambda k: _n((item.get(k) or {}).get("totalCount")) if isinstance(item.get(k), dict) else None
+    return dict(private=item.get("isPrivate") is not False, open_issues=cnt("issues"), open_prs=cnt("pullRequests"))
+
+
+def store_meta(con, meta: dict, on: str) -> None:
+    """The latest privacy and open counts per repo into moni_token's DB (`gh_repo_meta`, ADR-0013). Local only."""
+    con.executemany("INSERT OR REPLACE INTO gh_repo_meta VALUES (?,?,?,?,?)",
+                    [(r, int(m["private"]), m["open_issues"], m["open_prs"], on) for r, m in sorted(meta.items())])
+    con.commit()
+
+
+def load_meta(con) -> dict:
+    return {r: dict(private=bool(pv), open_issues=i, open_prs=pr, snapshot_on=on)
+            for r, pv, i, pr, on in con.execute("SELECT repo, private, open_issues, open_prs, snapshot_on "
+                                                "FROM gh_repo_meta")}
 
 
 def pick_repos(listed: list[str], p: GhTrafficParams) -> list[str]:
@@ -392,7 +432,7 @@ def scan_own_clones(p: GhTrafficParams, usage_db=None, projects=None) -> dict:
 def settings_key(p: GhTrafficParams) -> str:
     """A passed check counts only for the settings it ran with."""
     return json.dumps([sorted(p.repos), sorted(p.exclude), resolve_db(p), p.mnemento_dir, p.mnemento_python,
-                       p.gh_path, p.max_repos])
+                       p.gh_path, p.max_repos] + ([True] if p.include_private else []))   # old keys stay valid
 
 
 def save_check(p: GhTrafficParams, res: dict, now_ms: int) -> None:
@@ -452,7 +492,9 @@ def status_line(st: dict) -> str:
     res = last.get("result") or []
     tot = {k: sum(r.get(k, 0) for r in res) for k in ("inserted", "updated", "unchanged")}
     errs = last.get("repo_errors") or {}
-    return (f"gh-traffic {when}: {last.get('repos', 0)} repos, {last.get('calls', 0)} gh calls, "
+    return (f"gh-traffic {when}: {last.get('repos', 0)} repos"
+            + (f" ({last['private']} private)" if last.get("private") else "")
+            + f", {last.get('calls', 0)} gh calls, "
             f"inserted {tot['inserted']}, updated {tot['updated']}, unchanged {tot['unchanged']}"
             + (f", commits for {len(last['commits'])} repos" if last.get("commits") else "")
             + (f", {last['remote_sessions_new']} new remote-session clone(s)" if last.get("remote_sessions_new") else "")
@@ -555,8 +597,9 @@ def _collect(p, now_ms, dry_run, exe, run, writer_run, ucon=None) -> dict:
     errors: dict[str, str] = {}
     commits: dict[str, dict] = {}
     today = utc_today(now_ms)
+    meta: dict[str, dict] = {}
     try:
-        repos = list_repos(gh, p)
+        repos = list_repos(gh, p, meta)
         for repo in repos:
             try:
                 raw = fetch_repo(gh, repo)
@@ -580,7 +623,8 @@ def _collect(p, now_ms, dry_run, exe, run, writer_run, ucon=None) -> dict:
         from .ghcommits import store
         for repo, c in commits.items():
             remote += store(ucon, repo, c, today)
-    base = dict(repos=len(repos), calls=gh.calls, repo_errors=errors, counts={t: len(v) for t, v in rows.items()},
+        store_meta(ucon, meta, on)   # ADR-0013: privacy and open issue / PR counts, from the list call above
+    base = dict(repos=len(repos), private=sum(1 for m in meta.values() if m["private"]), calls=gh.calls, repo_errors=errors, counts={t: len(v) for t, v in rows.items()},
                 commits={repo: dict(days=len(c["days"]), commits=sum(c["days"].values()), sessions=len(c["sessions"]))
                          for repo, c in commits.items()}, remote_sessions_new=remote)
     if not dry_run:   # issue #20: the own-clone counter matches only these repos

@@ -35,6 +35,7 @@ Example config.toml:
     mnemento_python = ""        # or: a python that can `import mnemento` (wins over mnemento_dir)
     gh_path = ""                # optional: full path to gh.exe; else PATH, then the usual install folder
     max_repos = 50              # at most this many repos per run (5 read calls each)
+    include_private = false     # also your private repos (ADR-0013); they stay local like everything else
 """
 import json
 import re
@@ -210,6 +211,7 @@ class GhTrafficParams:
     mnemento_python: str = ""
     gh_path: str = ""
     max_repos: int = 50
+    include_private: bool = False   # ADR-0013: the owner's private repos too
 
 
 def load_gh_traffic_params(path=None) -> GhTrafficParams:
@@ -226,7 +228,8 @@ def load_gh_traffic_params(path=None) -> GhTrafficParams:
     return GhTrafficParams(enabled=raw.get("enabled") is True, repos=tuple(r for r in lst("repos") if repo_name_ok(r)),
                            exclude=lst("exclude"), mnemento_db=s("mnemento_db"), mnemento_dir=s("mnemento_dir"),
                            mnemento_python=s("mnemento_python"), gh_path=s("gh_path"),
-                           max_repos=_int(raw.get("max_repos"), 50, 1, 500))
+                           max_repos=_int(raw.get("max_repos"), 50, 1, 500),
+                           include_private=raw.get("include_private") is True)
 
 
 def set_gh_traffic_enabled(on: bool, path=None) -> Path:

@@ -178,7 +178,7 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
                 from . import ghpage
                 from .settings import load_gh_traffic_params
                 p = load_gh_traffic_params()
-                own = commits = None
+                own = commits = meta = None
                 if p.enabled:   # issue #20: our own clones, counted from the logs (incremental) and read back
                     from . import gh_traffic, ghcommits, ownclones
                     try:
@@ -187,11 +187,13 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
                         try:
                             own = ownclones.load(con)
                             commits = ghcommits.load(con)   # issue #21: stored by the daily run; no GitHub call here
+                            meta = gh_traffic.load_meta(con)   # ADR-0013: privacy, open issues / PRs
                         finally:
                             con.close()
                     except Exception:   # the page still shows GitHub's numbers
-                        own = commits = None
-                html = ghpage.render(ghpage.build(p, date.today(), own=own, commits=commits), lg)
+                        own = commits = meta = None
+                html = ghpage.render(ghpage.build(p, date.today(), own=own, commits=commits, meta=meta), lg,
+                                     (q.get("vis") or ["all"])[0])
                 return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
             if u.path == "/api/state":
                 con = connect(db)

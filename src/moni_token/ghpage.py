@@ -27,7 +27,7 @@ border-radius:10px;padding:16px;margin-top:8px;min-width:0}.note{border-left:3px
 .repo h2{display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}.stats{display:flex;gap:18px;flex-wrap:wrap;margin:4px 0 10px}
 .stats b{font-size:18px}.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
 .lg{display:flex;gap:14px;color:var(--text-secondary);font-size:12px}.lg i{display:inline-block;width:10px;height:10px;
-margin-right:4px;vertical-align:-1px}.obs{margin:6px 0 10px}.empty{color:var(--muted)}svg{display:block;max-width:100%}pre{white-space:pre-wrap}
+margin-right:4px;vertical-align:-1px}.filter{margin:14px 0 0}.filter .on{text-decoration:underline}.obs{margin:6px 0 10px}.empty{color:var(--muted)}svg{display:block;max-width:100%}pre{white-space:pre-wrap}
 """
 
 
@@ -36,13 +36,15 @@ def _ro(db: str) -> sqlite3.Connection:
 
 
 def build(p: GhTrafficParams, today: date, days: int = DAYS, own: dict | None = None,
-          commits: dict | None = None) -> dict:
+          commits: dict | None = None, meta: dict | None = None) -> dict:
     """What the page shows. `state`: off | no_db | db_not_found | unreadable | not_registered | ok.
     `own` (issue #20): {(day, repo): {kind: count}} counted from the logs; None when there is none to show.
-    `commits` (issue #21): `ghcommits.load` - commit days per repo and the days they cover; None when there are none."""
+    `commits` (issue #21): `ghcommits.load` - commit days per repo and the days they cover; None when there are none.
+    `meta` (ADR-0013): `gh_traffic.load_meta` - privacy and open issue / PR counts per repo. With `include_private`
+    off, repos known to be private are left out even if Mnemento still holds their earlier points."""
     out = dict(enabled=p.enabled, state="off", repos=[], missing=[], mnemento=resolve_mnemento_python(p) is not None,
                last=status_line(load_state()), days=days, today=today.isoformat(), own=own is not None,
-               commits=bool(commits and commits.get("covered")))
+               commits=bool(commits and commits.get("covered")), include_private=p.include_private)
     if not p.enabled:
         return out
     db = resolve_db(p)
@@ -119,8 +121,26 @@ def build(p: GhTrafficParams, today: date, days: int = DAYS, own: dict | None = 
                             remote=sum(e["kinds"].get("remote_session", 0) for e in ests),
                             fetches=sum(e["activity"] - e["ours"] for e in ests), bot_days=sum(e["bot"] for e in ests))
         del r["days"]
-    out["repos"] = sorted(repos.values(), key=lambda r: (-r["views"], r["repo"].lower()))
+        m = (meta or {}).get(r["repo"]) or {}
+        r["private"] = m.get("private") is True
+        r["open_issues"], r["open_prs"] = m.get("open_issues"), m.get("open_prs")
+    out["repos"] = sorted((r for r in repos.values() if p.include_private or not r["private"]),
+                          key=lambda r: (-r["views"], r["repo"].lower()))
     return out
+
+
+VIS = ("all", "public", "private")
+
+
+def _filter(data: dict, vis: str, lang: str) -> str:
+    """ADR-0013: all / public / private as plain links (`?vis=`); the server renders the chosen set."""
+    n = dict(all=len(data["repos"]), private=sum(r["private"] for r in data["repos"]))
+    n["public"] = n["all"] - n["private"]
+    links = []
+    for v in VIS:
+        label = escape(t("p.g.f." + v, lang)) + f' <span class="k">{n[v]}</span>'
+        links.append(f'<b class="on">{label}</b>' if v == vis else f'<a href="/github?vis={v}&amp;lang={lang}">{label}</a>')
+    return f'<p class="filter"><span class="k">{escape(t("p.g.f.label", lang))}</span> {" · ".join(links)}</p>'
 
 
 def _bars(series: list[dict], lang: str) -> str:
@@ -186,18 +206,25 @@ def _table(rows: list[dict], field: str, lang: str) -> str:
             f'</th><th class="n">{escape(t("p.g.c_uniques", lang))}</th></tr></thead><tbody>{body}</tbody></table>')
 
 
-def _stats(s: dict | None, prev: dict | None, lang: str) -> str:
-    if not s:
-        return ""
+def _stats(s: dict | None, prev: dict | None, lang: str, r: dict | None = None) -> str:
+    """Stars, forks, watchers; open issues and open PRs apart when the repo list gave them (ADR-0013), else the REST
+    count that mixes the two."""
+    split = r is not None and (r.get("open_issues") is not None or r.get("open_prs") is not None)
     items = []
     for k in ("stars", "forks", "watchers", "open_issues"):
-        if k not in s:
+        if not s or k not in s or (split and k == "open_issues"):
             continue
         d = s[k] - prev[k] if prev and k in prev else 0
         delta = f' <span class="k">({"+" if d > 0 else ""}{d})</span>' if d else ""
         items.append(f'<span><span class="k">{escape(t("p.g.s_" + k, lang))}</span> <b>{s[k]}</b>{delta}</span>')
-    return (f'<div class="stats">{"".join(items)}<span class="k">'
-            f'{escape(t("p.g.as_of", lang, day=s.get("snapshot_on", "")))}</span></div>')
+    if split:
+        for k, key in (("open_issues", "p.g.s_issues"), ("open_prs", "p.g.s_prs")):
+            if r.get(k) is not None:
+                items.append(f'<span><span class="k">{escape(t(key, lang))}</span> <b>{r[k]}</b></span>')
+    if not items:
+        return ""
+    return (f'<div class="stats">{"".join(items)}' + (f'<span class="k">'
+            f'{escape(t("p.g.as_of", lang, day=s.get("snapshot_on", "")))}</span>' if s else "") + '</div>')
 
 
 def _own(r: dict, days: int, lang: str) -> str:
@@ -225,8 +252,9 @@ def _own(r: dict, days: int, lang: str) -> str:
             f'<th class="n">{e("p.g.o.c_outside_u")}</th><th></th></tr></thead><tbody>{body}</tbody></table></details>')
 
 
-def render(data: dict, lang: str = "ko") -> str:
+def render(data: dict, lang: str = "ko", vis: str = "all") -> str:
     e = lambda k, **kw: escape(t(k, lang, **kw))
+    vis = vis if vis in VIS else "all"
     parts = [f'<h1>{e("p.g.h1")}</h1><p class="sub">{e("p.g.sub", days=data["days"])}</p>']
     st = data["state"]
     if st == "off":
@@ -248,12 +276,18 @@ def render(data: dict, lang: str = "ko") -> str:
                      + ("" if data["own"] else f'<p class="k">{e("p.g.o.none")}</p>') + "</div>")
         if not data["repos"]:
             parts.append(f'<div class="card"><p class="empty">{e("p.g.empty")}</p></div>')
-        for r in data["repos"]:
+        shown = data["repos"]
+        if data.get("include_private") and data["repos"]:   # ADR-0013: all / public / private
+            parts.append(_filter(data, vis, lang))
+            if vis != "all":
+                shown = [r for r in shown if r.get("private") == (vis == "private")]
+        for r in shown:
             snap = f' <span class="k">{e("p.g.snap", day=r["snapshot"])}</span>' if r["snapshot"] else ""
+            badge = f'<span class="badge private">{e("p.g.private")}</span>' if r.get("private") else ""
             parts.append(
-                f'<section class="repo"><h2><span class="mono">{escape(r["repo"])}</span><span class="k">'
+                f'<section class="repo"><h2><span class="mono">{escape(r["repo"])}</span>{badge}<span class="k">'
                 f'{e("p.g.totals", days=data["days"], v=r["views"], c=r["clones"])}</span></h2>'
-                f'<div class="card">{_stats(r["stats"], r["prev_stats"], lang)}'
+                f'<div class="card">{_stats(r["stats"], r["prev_stats"], lang, r)}'
                 f'<div class="lg"><span><i style="background:var(--s1)"></i>{e("p.g.views")}</span>'
                 f'<span><i style="background:var(--s2)"></i>{e("p.g.clones")}</span>'
                 + (f'<span><i style="background:var(--s3)"></i>{e("p.g.c.legend")}</span>' if r["has_commits"]

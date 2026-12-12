@@ -103,7 +103,7 @@ moni_token은 Claude Code의 로컬 로그를 읽어서 이 질문에 답합니�
 | 부가기능 | 보이는 곳 | 하는 일 |
 |---|---|---|
 | [AWS 비용](#선택-상태줄에-aws-비용) | 상태줄, 사용량 페이지 카드 | 이번 달 누적 예상 비용과 예측치. 무료 AWS CLI 호출 3종만 사용하고 유료 API는 코드에서 막음 |
-| [GitHub 트래픽](#선택-github-트래픽) | 별도 `/github` 페이지 | 공개 저장소의 일별 조회·클론, 상위 유입 경로·페이지, 스타·포크를 하루 한 번 Mnemento에 쌓아, GitHub의 14일 보관 기간이 지나도 추이를 볼 수 있음 |
+| [GitHub 트래픽](#선택-github-트래픽) | 별도 `/github` 페이지 | 공개 저장소(비공개는 선택)의 일별 조회·클론, 상위 유입 경로·페이지, 스타·포크를 하루 한 번 Mnemento에 쌓아, GitHub의 14일 보관 기간이 지나도 추이를 볼 수 있음 |
 
 ## 기존 도구와의 차이
 
@@ -505,7 +505,7 @@ max_calls_month = 6000
 ## 선택: GitHub 트래픽
 
 GitHub는 저장소 트래픽(조회, 클론, 유입 경로, 많이 본 페이지)을 **14일치만** 보관합니다. 이 기능을 켜면 moni_token이
-하루 한 번 내 공개 저장소의 트래픽을 읽어 [Mnemento](https://github.com/reddol18/mnemento)에 시계열로 저장합니다.
+하루 한 번 내 공개 저장소(`include_private = true`면 비공개 저장소도)의 트래픽을 읽어 [Mnemento](https://github.com/reddol18/mnemento)에 시계열로 저장합니다.
 그래서 14일이 지나도 기록이 남고, 나중에 "pnu_api_mcp 출시 이후 주별 조회수"처럼 물어볼 수 있습니다.
 데이터는 상태줄이 아니라 별도 페이지 **http://127.0.0.1:4990/github**에서 봅니다.
 
@@ -516,10 +516,16 @@ GitHub는 저장소 트래픽(조회, 클론, 유입 경로, 많이 본 페이�
   않고 바로 끝나며, `/github`는 짧은 안내만 보여 주고 상단 메뉴의 링크도 사라집니다. **Mnemento에 이미 저장된 데이터는
   그대로 남습니다.**
 - **내 `gh` 로그인으로 읽기 전용 GitHub 호출만** 합니다. moni_token은 토큰을 저장하지 않고 로컬 데이터를 보내지 않습니다.
-  실행할 수 있는 것은 `gh repo list --visibility public --source --no-archived`, `gh api repos/{owner}/{repo}`,
+  실행할 수 있는 것은 `gh repo list --visibility public --source --no-archived --json nameWithOwner,isPrivate,issues,pullRequests`
+  (`include_private = true`면 `--visibility public` 없이), `gh api repos/{owner}/{repo}`,
   `gh api repos/{owner}/{repo}/traffic/{views,clones,popular/referrers,popular/paths}`,
   `gh api "repos/{owner}/{repo}/commits?since=<날짜>T00:00:00Z&per_page=100"`(앞 쪽이 꽉 찼을 때만 2·3쪽)뿐이고,
   나머지는 코드에서 거부합니다. 하루에 저장소당 6회, 목록 1회입니다.
+- **비공개 저장소(선택).** `[gh_traffic]`에 `include_private = true`를 넣으면 내 비공개 저장소도 다룹니다(포크·보관
+  저장소는 제외). `/github`에서 작은 **비공개** 배지가 붙고, **전체 / 공개 / 비공개** 필터가 생깁니다. 이름과 숫자는
+  다른 데이터처럼 이 PC에만 남습니다([ADR-0013](docs/adr/0013-private-repos-and-open-counts.md)).
+- **열린 이슈와 열린 PR을 따로.** 목록 호출이 저장소마다 열린 이슈·열린 PR 수도 주므로, `/github`가 둘을 나눠
+  보여 줍니다(GitHub의 `open_issues_count`는 둘을 합친 수). 추가 호출은 없습니다.
 - **LLM 없음.** Mnemento의 결정론적 시계열 API(`mnemento.series.ingest`)로 씁니다. 텍스트 입력(ingest)이나 `record`
   도구는 쓰지 않습니다. 다시 받은 날짜는 같은 점을 갱신하므로 같은 날 두 번 돌려도 바뀌는 것이 없고, 빠진 날은 14일
   안이면 다음 실행 때 채워집니다.
@@ -543,6 +549,7 @@ mnemento_dir = "C:/path/to/mnemento"                 # .venv가 있는 Mnemento 
 # exclude = ["old-repo"]                             # 뺄 저장소
 # gh_path = ""           # 선택. 없으면 PATH, 그다음 일반 설치 폴더
 # max_repos = 50
+# include_private = false   # true면 비공개 저장소도
 ```
 
 moni_token은 자체 의존성이 없어서, Mnemento를 Mnemento 자신의 인터프리터로 실행하고 행을 넘겨줍니다.

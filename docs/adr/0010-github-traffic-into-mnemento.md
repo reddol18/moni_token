@@ -40,7 +40,7 @@
 
 | 명령 | 조건 |
 |---|---|
-| `gh repo list` | 플래그는 `--visibility public`(필수), `--source`, `--no-archived`, `--json nameWithOwner`, `--limit N`만, 각각 한 번 |
+| `gh repo list` | 플래그는 `--source`·`--no-archived`·`--json nameWithOwner,isPrivate,issues,pullRequests`·`--limit N`(필수)과 `--visibility public`(선택)만, 각각 한 번. **2026-12-12 사용자 승인으로 변경**([ADR-0013](0013-private-repos-and-open-counts.md)): `include_private = true`일 때만 `--visibility public`을 빼서 비공개 저장소도 받는다(기본 false면 이전처럼 `--visibility public`). 같은 호출이 저장소마다 비공개 여부와 열린 이슈·열린 PR 수를 준다. `--visibility private`·`internal`·다른 필드·`--fork`·`--jq`·소유자 인자는 거부 |
 | `gh api repos/{owner}/{name}` | 인자는 경로 하나뿐 |
 | `gh api repos/{owner}/{name}/traffic/{views\|clones\|popular/referrers\|popular/paths}` | 인자는 경로 하나뿐 |
 | `gh api repos/{owner}/{name}/commits?since=YYYY-MM-DDT00:00:00Z&per_page=100[&page=2\|3]` | **2026-12-03 사용자 승인으로 추가**(issue https://github.com/reddol18/moni_token/issues/21, [ADR-0012](0012-commit-days-and-remote-sessions.md)). 인자는 경로 하나뿐, 쿼리는 이 모양 그대로(UTC 자정의 실제 날짜, `per_page=100`, 2·3쪽만). `sha`·`author` 등 다른 매개변수 금지 |
@@ -118,7 +118,7 @@
 
 ### 7. 원문 미저장(규칙 1)과의 관계
 
-저장하는 것은 숫자, 저장소 이름, GitHub가 집계한 유입 사이트 이름과 경로(공개 저장소의 URL 경로)뿐이다. 대화·파일 내용·명령 문자열은 없다.
+저장하는 것은 숫자, 저장소 이름, GitHub가 집계한 유입 사이트 이름과 경로(저장소의 URL 경로, ADR-0013부터 비공개 저장소 포함)뿐이다. 대화·파일 내용·명령 문자열은 없다.
 `~/.moni_token/gh_traffic.json`에는 마지막 실행의 시각·호출 수·행 수·오류 코드·batch id만.
 
 ## 대안

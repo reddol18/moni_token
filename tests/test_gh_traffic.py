@@ -57,15 +57,21 @@ PATHS = [{"path": "/reddol18/demo", "title": "reddol18/demo: a demo", "count": 3
          {"path": "/reddol18/demo/blob/main/README.md", "title": "README", "count": 5, "uniques": 2}]
 REPO = {"full_name": "reddol18/demo", "stargazers_count": 7, "watchers_count": 7, "subscribers_count": 2,
         "forks_count": 1, "open_issues_count": 3}
-LISTED = [{"nameWithOwner": "reddol18/demo"}, {"nameWithOwner": "reddol18/other"}]
+LISTED = [{"nameWithOwner": "reddol18/demo", "isPrivate": False, "issues": {"totalCount": 2},
+           "pullRequests": {"totalCount": 1}},
+          {"nameWithOwner": "reddol18/other", "isPrivate": False, "issues": {"totalCount": 0},
+           "pullRequests": {"totalCount": 0}}]
+SECRET = {"nameWithOwner": "reddol18/secret", "isPrivate": True, "issues": {"totalCount": 4},
+          "pullRequests": {"totalCount": 0}}
 
 
 class FakeGh:
     """In-process stand-in for subprocess.run: records argv, answers like `gh`."""
 
-    def __init__(self, answers=None, fail=None):
+    def __init__(self, answers=None, fail=None, listed=None):
         self.calls, self.fail = [], fail or {}
         self.answers = answers or {}
+        self.listed = LISTED if listed is None else listed
 
     def __call__(self, cmd, **kw):
         assert kw.get("timeout") and kw.get("capture_output") and "shell" not in kw
@@ -76,8 +82,9 @@ class FakeGh:
         for k, err in self.fail.items():
             if k == key or (k != "list" and key.startswith(k)):
                 return subprocess.CompletedProcess(cmd, 1, b"", err.encode())
-        if key == "list":
-            return subprocess.CompletedProcess(cmd, 0, json.dumps(LISTED).encode(), b"")
+        if key == "list":   # like gh: `--visibility public` leaves the private ones out
+            ls = [x for x in self.listed if "--visibility" not in args or x.get("isPrivate") is False]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(ls).encode(), b"")
         if "/commits?" in key:
             repo = "/".join(key.removeprefix("repos/").split("/")[:2])
             ans = self.answers.get((repo, "commits"), [])
@@ -103,7 +110,7 @@ def on(**kw):
 # --- the allowlist ------------------------------------------------------------------------------------------------
 
 def test_guard_allows_only_repo_list_and_the_read_paths():
-    assert g.guard(["repo", "list", "--visibility", "public", "--source", "--no-archived", "--json", "nameWithOwner",
+    assert g.guard(["repo", "list", "--visibility", "public", "--source", "--no-archived", "--json", g.LIST_JSON,
                     "--limit", "50"]) == "repo list"
     for ok in ("repos/reddol18/moni_token", "repos/reddol18/moni_token/traffic/views",
                "repos/reddol18/x.y/traffic/clones", "repos/a-b/c_d/traffic/popular/referrers",
@@ -118,6 +125,67 @@ def test_guard_allows_only_repo_list_and_the_read_paths():
                 ["api", "repos/a/b", "--method", "PATCH"], ["api"], [], ["api", 1], "api repos/a/b"):
         with pytest.raises(g.NotAllowed):
             g.guard(bad)
+
+
+def test_guard_repo_list_forms_with_and_without_private():
+    """ADR-0013: the public-only form and the form with private repos; nothing else."""
+    tail = ["--source", "--no-archived", "--json", g.LIST_JSON, "--limit", "50"]
+    assert g.guard(["repo", "list", *tail]) == "repo list"                              # include_private = true
+    assert g.guard(["repo", "list", "--visibility", "public", *tail]) == "repo list"    # the default
+    assert g.guard(["repo", "list", "--limit", "9", "--json", g.LIST_JSON, "--no-archived", "--source"]) == "repo list"
+    for bad in (["repo", "list", "--visibility", "private", *tail], ["repo", "list", "--visibility", "internal", *tail],
+                ["repo", "list", "--visibility", "all", *tail],
+                ["repo", "list", "--no-archived", "--json", g.LIST_JSON, "--limit", "50"],     # forks too
+                ["repo", "list", "--source", "--json", g.LIST_JSON, "--limit", "50"],          # archived too
+                ["repo", "list", "--source", "--no-archived", "--limit", "50"],                # gh's default text
+                ["repo", "list", "--source", "--no-archived", "--json", g.LIST_JSON],          # no limit
+                ["repo", "list", "--source", "--no-archived", "--json", "nameWithOwner", "--limit", "50"],
+                ["repo", "list", "--source", "--no-archived", "--json", g.LIST_JSON + ",sshUrl", "--limit", "50"],
+                ["repo", "list", "--source", "--no-archived", "--json", "nameWithOwner,isPrivate,issues", "--limit",
+                 "50"], ["repo", "list", *tail, "--fork"], ["repo", "list", *tail, "--source"],
+                ["repo", "list", "someone", *tail], ["repo", "list", *tail, "--jq", ".[]"],
+                ["repo", "list", "--source", "--no-archived", "--json", g.LIST_JSON, "--limit", "1000"]):
+        with pytest.raises(g.NotAllowed):
+            g.guard(bad)
+
+
+def test_repo_meta_counts_from_sample_json():
+    """gh's open counts: `issues` has no PRs in it. Odd values become None; unknown privacy counts as private."""
+    sample = json.loads('[{"isPrivate":false,"issues":{"totalCount":2},"nameWithOwner":"reddol18/moni_token",'
+                        '"pullRequests":{"totalCount":1}},{"isPrivate":true,"issues":{"totalCount":19},'
+                        '"nameWithOwner":"reddol18/map2022","pullRequests":{"totalCount":0}}]')
+    assert [g.repo_meta(x) for x in sample] == [dict(private=False, open_issues=2, open_prs=1),
+                                                dict(private=True, open_issues=19, open_prs=0)]
+    assert g.repo_meta({"nameWithOwner": "a/b", "issues": {"totalCount": -1}, "pullRequests": 3}) == \
+        dict(private=True, open_issues=None, open_prs=None)
+
+
+def test_include_private_off_leaves_private_repos_out(home):
+    run = FakeGh(listed=[*LISTED, SECRET])
+    meta: dict = {}
+    assert g.list_repos(g.Gh(["gh"], run), on(), meta) == ["reddol18/demo", "reddol18/other"]
+    assert "--visibility" in run.calls[0] and "reddol18/secret" not in meta
+    # even if gh answered with a private repo, the second lock drops it
+    gh =g.Gh(["gh"], lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, json.dumps([SECRET]).encode(), b""))
+    assert g.list_repos(gh, on()) == []
+    # on: one call without --visibility, the private repo is listed and marked
+    run = FakeGh(listed=[*LISTED, SECRET])
+    meta = {}
+    assert g.list_repos(g.Gh(["gh"], run), on(include_private=True), meta) == ["reddol18/demo", "reddol18/other",
+                                                                                "reddol18/secret"]
+    assert "--visibility" not in run.calls[0] and len(run.calls) == 1
+    assert meta["reddol18/secret"] == dict(private=True, open_issues=4, open_prs=0)
+    assert meta["reddol18/demo"] == dict(private=False, open_issues=2, open_prs=1)
+
+
+def test_include_private_setting(home):
+    assert load_gh_traffic_params().include_private is False
+    (home / "config.toml").write_text('[gh_traffic]\nenabled = true\ninclude_private = "yes"\n', encoding="utf-8")
+    assert load_gh_traffic_params().include_private is False   # only a real true
+    (home / "config.toml").write_text('[gh_traffic]\nenabled = true\ninclude_private = true\n', encoding="utf-8")
+    p = load_gh_traffic_params()
+    assert p.include_private is True and g.settings_key(p) != g.settings_key(on())
+    assert g.settings_key(on()) == g.settings_key(GhTrafficParams(enabled=True))   # old passed checks stay valid
 
 
 def test_a_refused_call_never_starts_a_process():
@@ -422,6 +490,66 @@ def test_page_enabled_shows_traffic_referrers_paths_and_stats(home, tmp_path):
         assert all(w in html for w in words), lang
         assert "github.com" in html and "/reddol18/demo/blob/main/README.md" in html and "<svg" in html
     assert db.read_bytes() == before
+
+
+def _with_secret(db: Path) -> Path:
+    con = sqlite3.connect(db)
+    for r in g.traffic_rows("reddol18/secret", views(base=1), clones()):
+        con.execute("INSERT INTO series_points VALUES ('gh_repo_traffic', ?, ?, ?, 'b')",
+                    (json.dumps([r["repo"]]), r["day"], json.dumps(r)))
+    con.commit()
+    con.close()
+    return db
+
+
+META = {"reddol18/demo": dict(private=False, open_issues=2, open_prs=1, snapshot_on="2026-12-03"),
+        "reddol18/secret": dict(private=True, open_issues=4, open_prs=0, snapshot_on="2026-12-03")}
+
+
+def test_page_private_badge_filter_and_split_counts(home, tmp_path):
+    """ADR-0013: a private badge, all / public / private links, open issues and open PRs apart."""
+    db = _with_secret(fake_mnemento_db(tmp_path / "m.db"))
+    p = on(mnemento_db=str(db), mnemento_python=sys.executable, include_private=True)
+    d = ghpage.build(p, date(2026, 12, 4), meta=META)
+    assert [(r["repo"], r["private"]) for r in d["repos"]] == [("reddol18/demo", False), ("reddol18/secret", True)]
+    for lang, words in (("en", ('class="badge private">private<', "Open issues", "Open PRs", ">All <", ">Public <",
+                                ">Private <")),
+                        ("ko", ('class="badge private">비공개<', "열린 이슈", "열린 PR", ">전체 <", ">공개 <"))):
+        html = ghpage.render(d, lang)
+        assert all(w in html for w in words), lang
+        assert html.count('class="badge private"') == 1 and "reddol18/demo" in html and "reddol18/secret" in html
+        assert f'href="/github?vis=private&amp;lang={lang}"' in html and 'href="/github?vis=all' not in html
+    en = ghpage.render(d, "en")
+    assert ">Open issues + PRs<" not in en   # the mixed REST count gives way to the split one
+    assert ">Open issues</span> <b>2</b>" in en and ">Open PRs</span> <b>1</b>" in en
+    pub, priv = ghpage.render(d, "en", "public"), ghpage.render(d, "en", "private")
+    assert "reddol18/demo" in pub and "reddol18/secret</span>" not in pub
+    assert "reddol18/secret</span>" in priv and 'mono">reddol18/demo</span>' not in priv
+    assert ghpage.render(d, "en", "<x>") == en   # anything else is "all"
+    # off: the private repo is left out and there is no filter; without meta, the REST count as before
+    off = ghpage.build(on(mnemento_db=str(db), mnemento_python=sys.executable), date(2026, 12, 4), meta=META)
+    html = ghpage.render(off, "en")
+    assert [r["repo"] for r in off["repos"]] == ["reddol18/demo"] and "reddol18/secret" not in html \
+        and "?vis=" not in html
+    assert ">Open issues + PRs<" in ghpage.render(ghpage.build(p, date(2026, 12, 4)), "en")
+
+
+def test_collect_stores_privacy_and_counts_locally(home, tmp_path):
+    from moni_token.db import connect
+    run = FakeGh(listed=[*LISTED, SECRET])
+    db = tmp_path / "m.db"
+    db.write_bytes(b"")
+    ok = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, b'{"ok": true, "results": []}\n', b"")
+    r = g.collect(on(mnemento_db=str(db), mnemento_python=sys.executable, include_private=True), NOW, exe=["gh"],
+                  run=run, writer_run=ok, usage_db=tmp_path / "u.db")
+    assert r["ok"] and r["repos"] == 3 and r["private"] == 1 and r["calls"] == 1 + 3 * 6
+    con = connect(tmp_path / "u.db")
+    try:
+        meta = g.load_meta(con)
+    finally:
+        con.close()
+    assert meta["reddol18/secret"] == dict(private=True, open_issues=4, open_prs=0, snapshot_on=g.local_day(NOW))
+    assert meta["reddol18/demo"]["open_prs"] == 1 and "(1 private)" in g.status_line(g.load_state())
 
 
 def test_page_says_plainly_what_is_missing(home, tmp_path):
