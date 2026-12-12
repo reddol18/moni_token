@@ -209,16 +209,26 @@ def repo_meta(item: dict) -> dict:
 
 
 def store_meta(con, meta: dict, on: str) -> None:
-    """The latest privacy and open counts per repo into moni_token's DB (`gh_repo_meta`, ADR-0013). Local only."""
-    con.executemany("INSERT OR REPLACE INTO gh_repo_meta VALUES (?,?,?,?,?)",
-                    [(r, int(m["private"]), m["open_issues"], m["open_prs"], on) for r, m in sorted(meta.items())])
+    """The latest privacy and open counts per repo into moni_token's DB (`gh_repo_meta`, ADR-0013). Local only.
+    `created_on` (issue #22, the creation day only) keeps its stored value when this run did not see it."""
+    con.executemany("INSERT INTO gh_repo_meta (repo, private, open_issues, open_prs, snapshot_on, created_on) "
+                    "VALUES (?,?,?,?,?,?) ON CONFLICT(repo) DO UPDATE SET private=excluded.private, "
+                    "open_issues=excluded.open_issues, open_prs=excluded.open_prs, snapshot_on=excluded.snapshot_on, "
+                    "created_on=COALESCE(excluded.created_on, gh_repo_meta.created_on)",
+                    [(r, int(m["private"]), m["open_issues"], m["open_prs"], on, m.get("created_on"))
+                     for r, m in sorted(meta.items())])
     con.commit()
 
 
+def created_day(repo_json) -> str | None:
+    """issue #22: only the UTC creation day from the `gh api repos/{repo}` answer the collect already fetches."""
+    return _day(repo_json.get("created_at")) if isinstance(repo_json, dict) else None
+
+
 def load_meta(con) -> dict:
-    return {r: dict(private=bool(pv), open_issues=i, open_prs=pr, snapshot_on=on)
-            for r, pv, i, pr, on in con.execute("SELECT repo, private, open_issues, open_prs, snapshot_on "
-                                                "FROM gh_repo_meta")}
+    return {r: dict(private=bool(pv), open_issues=i, open_prs=pr, snapshot_on=on, created_on=c)
+            for r, pv, i, pr, on, c in con.execute("SELECT repo, private, open_issues, open_prs, snapshot_on, "
+                                                   "created_on FROM gh_repo_meta")}
 
 
 def pick_repos(listed: list[str], p: GhTrafficParams) -> list[str]:
@@ -608,6 +618,8 @@ def _collect(p, now_ms, dry_run, exe, run, writer_run, ucon=None) -> dict:
                     raise
                 errors[repo] = e.code       # e.g. Forbidden: no push access to a repo added in settings
                 continue
+            if repo in meta:   # issue #22: the creation day from the answer above; no extra call
+                meta[repo]["created_on"] = created_day(raw.get("repo"))
             for t, rs in rows_for(repo, raw, on).items():
                 rows[t] += rs
             try:
@@ -624,7 +636,8 @@ def _collect(p, now_ms, dry_run, exe, run, writer_run, ucon=None) -> dict:
         for repo, c in commits.items():
             remote += store(ucon, repo, c, today)
         store_meta(ucon, meta, on)   # ADR-0013: privacy and open issue / PR counts, from the list call above
-    base = dict(repos=len(repos), private=sum(1 for m in meta.values() if m["private"]), calls=gh.calls, repo_errors=errors, counts={t: len(v) for t, v in rows.items()},
+    base = dict(repos=len(repos), private=sum(1 for m in meta.values() if m["private"]),
+                created_on=sum(1 for m in meta.values() if m.get("created_on")), calls=gh.calls, repo_errors=errors, counts={t: len(v) for t, v in rows.items()},
                 commits={repo: dict(days=len(c["days"]), commits=sum(c["days"].values()), sessions=len(c["sessions"]))
                          for repo, c in commits.items()}, remote_sessions_new=remote)
     if not dry_run:   # issue #20: the own-clone counter matches only these repos

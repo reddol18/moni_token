@@ -193,7 +193,8 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
                     except Exception:   # the page still shows GitHub's numbers
                         own = commits = meta = None
                 html = ghpage.render(ghpage.build(p, date.today(), own=own, commits=commits, meta=meta), lg,
-                                     (q.get("vis") or ["all"])[0])
+                                     (q.get("vis") or ["all"])[0], (q.get("sort") or ["views"])[0],
+                                     (q.get("created") or ["all"])[0], (q.get("since") or [""])[0])   # issue #22
                 return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
             if u.path == "/api/state":
                 con = connect(db)

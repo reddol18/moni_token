@@ -543,6 +543,10 @@ is shown on its own page, **http://127.0.0.1:4990/github**, never in the status 
   ([ADR-0013](docs/adr/0013-private-repos-and-open-counts.md)).
 - **Open issues and open PRs apart.** The list call also returns each repo's open issue and open PR counts, so
   `/github` shows them separately (GitHub's `open_issues_count` mixes the two). No extra call.
+- **Sort and filter.** `/github` sorts repos by open issues (`?sort=issues`, `?sort=issues_asc`) and filters them by
+  creation date (`?created=30d|90d|365d`, or `?created=since&since=YYYY-MM-DD`), together with `?vis=`. The creation
+  day is taken from the `gh api repos/{owner}/{repo}` answer above (only the date is kept). Repos whose day has not
+  been collected yet stay on the page with a note.
 - **No LLM.** Rows are written with Mnemento's deterministic series API (`mnemento.series.ingest`), not with its
   text-ingest or `record` tools. Re-fetched days update the same point, so a second run the same day changes nothing,
   and a missed day is filled on the next run as long as it is within the 14 days.

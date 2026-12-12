@@ -27,7 +27,7 @@ border-radius:10px;padding:16px;margin-top:8px;min-width:0}.note{border-left:3px
 .repo h2{display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}.stats{display:flex;gap:18px;flex-wrap:wrap;margin:4px 0 10px}
 .stats b{font-size:18px}.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
 .lg{display:flex;gap:14px;color:var(--text-secondary);font-size:12px}.lg i{display:inline-block;width:10px;height:10px;
-margin-right:4px;vertical-align:-1px}.filter{margin:14px 0 0}.filter .on{text-decoration:underline}.obs{margin:6px 0 10px}.empty{color:var(--muted)}svg{display:block;max-width:100%}pre{white-space:pre-wrap}
+margin-right:4px;vertical-align:-1px}.filter{margin:14px 0 0}.filter .on{text-decoration:underline}.obs{margin:6px 0 10px}.empty{color:var(--muted)}.since{display:inline}.since input,.since button{font:inherit;font-size:12px}svg{display:block;max-width:100%}pre{white-space:pre-wrap}
 """
 
 
@@ -124,23 +124,90 @@ def build(p: GhTrafficParams, today: date, days: int = DAYS, own: dict | None = 
         m = (meta or {}).get(r["repo"]) or {}
         r["private"] = m.get("private") is True
         r["open_issues"], r["open_prs"] = m.get("open_issues"), m.get("open_prs")
+        r["created_on"] = m.get("created_on")   # issue #22: None until the daily run has seen it
     out["repos"] = sorted((r for r in repos.values() if p.include_private or not r["private"]),
                           key=lambda r: (-r["views"], r["repo"].lower()))
     return out
 
 
 VIS = ("all", "public", "private")
+SORTS = ("views", "issues", "issues_asc")                 # issue #22: `?sort=`; views is the original order
+CREATED = {"all": None, "30d": 30, "90d": 90, "365d": 365, "since": None}   # issue #22: `?created=` (+ `since=`)
 
 
-def _filter(data: dict, vis: str, lang: str) -> str:
+def view_opts(vis: str = "all", sort: str = "views", created: str = "all", since: str = "") -> dict:
+    """The page's URL state, cleaned: unknown values fall back to the defaults; `since` must be a YYYY-MM-DD day."""
+    try:
+        since = date.fromisoformat(since).isoformat() if since and len(since) == 10 else ""
+    except ValueError:
+        since = ""
+    created = created if created in CREATED else "all"
+    if created == "since" and not since:
+        created = "all"
+    return dict(vis=vis if vis in VIS else "all", sort=sort if sort in SORTS else "views", created=created,
+                since=since if created == "since" else "")
+
+
+def _url(o: dict, lang: str, **change) -> str:
+    """A /github link that keeps every other control's state; defaults are left out of the URL."""
+    o = {**o, **change}
+    if o["created"] != "since":
+        o["since"] = ""
+    q = [f"{k}={o[k]}" for k, d in (("vis", "all"), ("sort", "views"), ("created", "all"), ("since", ""))
+         if o[k] != d]
+    return escape("/github?" + "&".join([*q, f"lang={lang}"]))
+
+
+def cutoff(o: dict, today: str) -> str | None:
+    """The first creation day kept by the filter, or None for no filter."""
+    if o["created"] == "since":
+        return o["since"]
+    n = CREATED.get(o["created"])
+    return (date.fromisoformat(today) - timedelta(days=n - 1)).isoformat() if n else None
+
+
+def select(repos: list[dict], o: dict, today: str) -> list[dict]:
+    """issue #22: the creation-date filter, then the sort. Repos without a creation day yet stay in (the page notes
+    them). The sort is stable, so ties keep the default order (views); repos without an issue count go last."""
+    cut = cutoff(o, today)
+    out = [r for r in repos if cut is None or not r.get("created_on") or r["created_on"] >= cut]
+    if o["sort"] in ("issues", "issues_asc"):
+        sign = -1 if o["sort"] == "issues" else 1
+        out = sorted(out, key=lambda r: (r.get("open_issues") is None, sign * (r.get("open_issues") or 0)))
+    return out
+
+
+def _links(o: dict, lang: str, key: str, values, prefix: str, counts: dict | None = None) -> str:
+    """One row of plain links for URL key `key`; labels are `{prefix}.{value}`, the row's label `{prefix}.label`."""
+    label_key, links = prefix + ".label", []
+    for v in values:
+        label = escape(t(f"{prefix}.{v}", lang)) + (f' <span class="k">{counts[v]}</span>' if counts else "")
+        links.append(f'<b class="on">{label}</b>' if v == o[key] else f'<a href="{_url(o, lang, **{key: v})}">{label}</a>')
+    return f'<span class="k">{escape(t(label_key, lang))}</span> {" · ".join(links)}'
+
+
+def _filter(repos: list[dict], o: dict, lang: str) -> str:
     """ADR-0013: all / public / private as plain links (`?vis=`); the server renders the chosen set."""
-    n = dict(all=len(data["repos"]), private=sum(r["private"] for r in data["repos"]))
+    n = dict(all=len(repos), private=sum(r["private"] for r in repos))
     n["public"] = n["all"] - n["private"]
-    links = []
-    for v in VIS:
-        label = escape(t("p.g.f." + v, lang)) + f' <span class="k">{n[v]}</span>'
-        links.append(f'<b class="on">{label}</b>' if v == vis else f'<a href="/github?vis={v}&amp;lang={lang}">{label}</a>')
-    return f'<p class="filter"><span class="k">{escape(t("p.g.f.label", lang))}</span> {" · ".join(links)}</p>'
+    return f'<p class="filter">{_links(o, lang, "vis", VIS, "p.g.f", n)}</p>'
+
+
+def _controls(o: dict, lang: str, missing: int) -> str:
+    """issue #22: sort links, creation-date links and a GET form for "since a day". Plain HTML, no script."""
+    e = lambda k, **kw: escape(t(k, lang, **kw))
+    hidden = "".join(f'<input type="hidden" name="{k}" value="{escape(o[k])}">' for k, d in
+                     (("vis", "all"), ("sort", "views")) if o[k] != d)
+    form = (f'<form method="get" action="/github" class="since">{hidden}<input type="hidden" name="created" '
+            f'value="since"><input type="hidden" name="lang" value="{escape(lang)}"><label>'
+            + (f'<b class="on">{e("p.g.created.since")}</b>' if o["created"] == "since" else e("p.g.created.since"))
+            + f' <input type="date" name="since" value="{escape(o["since"])}" required></label> '
+            f'<button type="submit">{e("p.g.created.apply")}</button></form>')
+    note = (f'<p class="k">{e("p.g.created.missing", n=missing)}</p>'
+            if missing and o["created"] != "all" else "")
+    return (f'<p class="filter">{_links(o, lang, "sort", SORTS, "p.g.sort")}</p>'
+            f'<div class="filter">{_links(o, lang, "created", [k for k in CREATED if k != "since"], "p.g.created")}'
+            f' · {form}</div>{note}')
 
 
 def _bars(series: list[dict], lang: str) -> str:
@@ -252,9 +319,11 @@ def _own(r: dict, days: int, lang: str) -> str:
             f'<th class="n">{e("p.g.o.c_outside_u")}</th><th></th></tr></thead><tbody>{body}</tbody></table></details>')
 
 
-def render(data: dict, lang: str = "ko", vis: str = "all") -> str:
+def render(data: dict, lang: str = "ko", vis: str = "all", sort: str = "views", created: str = "all",
+           since: str = "") -> str:
     e = lambda k, **kw: escape(t(k, lang, **kw))
-    vis = vis if vis in VIS else "all"
+    o = view_opts(vis, sort, created, since)
+    vis = o["vis"]
     parts = [f'<h1>{e("p.g.h1")}</h1><p class="sub">{e("p.g.sub", days=data["days"])}</p>']
     st = data["state"]
     if st == "off":
@@ -276,17 +345,23 @@ def render(data: dict, lang: str = "ko", vis: str = "all") -> str:
                      + ("" if data["own"] else f'<p class="k">{e("p.g.o.none")}</p>') + "</div>")
         if not data["repos"]:
             parts.append(f'<div class="card"><p class="empty">{e("p.g.empty")}</p></div>')
-        shown = data["repos"]
+        shown = select(data["repos"], o, data["today"])   # issue #22: creation-date filter, then the sort
+        if data["repos"]:
+            parts.append(_controls(o, lang, sum(1 for r in shown if not r.get("created_on"))))
         if data.get("include_private") and data["repos"]:   # ADR-0013: all / public / private
-            parts.append(_filter(data, vis, lang))
+            parts.append(_filter(shown, o, lang))
             if vis != "all":
                 shown = [r for r in shown if r.get("private") == (vis == "private")]
+        if data["repos"] and not shown:
+            parts.append(f'<div class="card"><p class="empty">{e("p.g.none_match")}</p></div>')
         for r in shown:
             snap = f' <span class="k">{e("p.g.snap", day=r["snapshot"])}</span>' if r["snapshot"] else ""
             badge = f'<span class="badge private">{e("p.g.private")}</span>' if r.get("private") else ""
+            made = (f'<span class="k">{e("p.g.created.on", day=r["created_on"])}</span>' if r.get("created_on")
+                    else f'<span class="k">{e("p.g.created.unknown")}</span>' if o["created"] != "all" else "")
             parts.append(
                 f'<section class="repo"><h2><span class="mono">{escape(r["repo"])}</span>{badge}<span class="k">'
-                f'{e("p.g.totals", days=data["days"], v=r["views"], c=r["clones"])}</span></h2>'
+                f'{e("p.g.totals", days=data["days"], v=r["views"], c=r["clones"])}</span>{made}</h2>'
                 f'<div class="card">{_stats(r["stats"], r["prev_stats"], lang, r)}'
                 f'<div class="lg"><span><i style="background:var(--s1)"></i>{e("p.g.views")}</span>'
                 f'<span><i style="background:var(--s2)"></i>{e("p.g.clones")}</span>'

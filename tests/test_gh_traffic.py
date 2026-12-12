@@ -56,7 +56,7 @@ REFERRERS = [{"referrer": "github.com", "count": 40, "uniques": 9}, {"referrer":
 PATHS = [{"path": "/reddol18/demo", "title": "reddol18/demo: a demo", "count": 30, "uniques": 8},
          {"path": "/reddol18/demo/blob/main/README.md", "title": "README", "count": 5, "uniques": 2}]
 REPO = {"full_name": "reddol18/demo", "stargazers_count": 7, "watchers_count": 7, "subscribers_count": 2,
-        "forks_count": 1, "open_issues_count": 3}
+        "forks_count": 1, "open_issues_count": 3, "created_at": "2025-03-14T23:30:00Z"}
 LISTED = [{"nameWithOwner": "reddol18/demo", "isPrivate": False, "issues": {"totalCount": 2},
            "pullRequests": {"totalCount": 1}},
           {"nameWithOwner": "reddol18/other", "isPrivate": False, "issues": {"totalCount": 0},
@@ -548,8 +548,114 @@ def test_collect_stores_privacy_and_counts_locally(home, tmp_path):
         meta = g.load_meta(con)
     finally:
         con.close()
-    assert meta["reddol18/secret"] == dict(private=True, open_issues=4, open_prs=0, snapshot_on=g.local_day(NOW))
+    assert meta["reddol18/secret"] == dict(private=True, open_issues=4, open_prs=0, snapshot_on=g.local_day(NOW),
+                                           created_on="2025-03-14")
     assert meta["reddol18/demo"]["open_prs"] == 1 and "(1 private)" in g.status_line(g.load_state())
+
+
+# --- issue #22: creation day, sort by open issues, creation-date filter -------------------------------------------
+
+def test_created_day_only_the_utc_date():
+    assert g.created_day({"created_at": "2025-03-14T23:30:00Z", "name": "x"}) == "2025-03-14"
+    assert g.created_day({"created_at": "2025-03-14T23:30:00+09:00"}) == "2025-03-14"
+    assert g.created_day({}) is None and g.created_day({"created_at": "nope"}) is None and g.created_day([]) is None
+
+
+def test_collect_stores_created_on_with_no_extra_call(home, tmp_path):
+    from moni_token.db import connect
+    ok = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, b'{"ok": true, "results": []}\n', b"")
+    p = on(mnemento_db=str(tmp_path / "m.db"), mnemento_python=sys.executable, include_private=True)
+    (tmp_path / "m.db").write_bytes(b"")
+    run = FakeGh(listed=[*LISTED, SECRET], answers={
+        ("reddol18/other", "repo"): {**REPO, "full_name": "reddol18/other", "created_at": "2026-11-20T01:00:00Z"},
+        ("reddol18/secret", "repo"): {k: v for k, v in REPO.items() if k != "created_at"}})
+    r = g.collect(p, NOW, exe=["gh"], run=run, writer_run=ok, usage_db=tmp_path / "u.db")
+    assert r["ok"] and r["calls"] == 1 + 3 * 6 and r["created_on"] == 2   # the same calls as before
+    assert sum(1 for c in run.calls if c[:2] == ["api", "repos/reddol18/demo"]) == 1
+    con = connect(tmp_path / "u.db")
+    try:
+        meta = g.load_meta(con)
+        assert {k: m["created_on"] for k, m in meta.items()} == {
+            "reddol18/demo": "2025-03-14", "reddol18/other": "2026-11-20", "reddol18/secret": None}
+        cols = [x[1] for x in con.execute("PRAGMA table_info(gh_repo_meta)")]
+        assert cols == ["repo", "private", "open_issues", "open_prs", "snapshot_on", "created_on"]
+        # a later run that does not see the day keeps the stored one; the counts are still refreshed
+        g.store_meta(con, {"reddol18/other": dict(private=False, open_issues=9, open_prs=0)}, "2026-12-05")
+        assert g.load_meta(con)["reddol18/other"] == dict(private=False, open_issues=9, open_prs=0,
+                                                          snapshot_on="2026-12-05", created_on="2026-11-20")
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("same_version", [True, False])
+def test_existing_gh_repo_meta_gets_created_on(tmp_path, same_version):
+    """An old DB (gh_repo_meta without created_on) keeps its rows: ALTER TABLE when the schema version is the same,
+    a by-name copy when it is rebuilt."""
+    from moni_token import db as dbm
+    path = tmp_path / "u.db"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE gh_repo_meta (repo TEXT PRIMARY KEY, private INTEGER NOT NULL, open_issues INTEGER, "
+                "open_prs INTEGER, snapshot_on TEXT NOT NULL)")
+    con.execute("INSERT INTO gh_repo_meta VALUES ('reddol18/demo', 0, 2, 1, '2026-12-03')")
+    con.execute(f"PRAGMA user_version = {dbm.SCHEMA_VERSION if same_version else dbm.SCHEMA_VERSION - 1}")
+    con.commit()
+    con.close()
+    con = dbm.connect(path)
+    try:
+        assert g.load_meta(con) == {"reddol18/demo": dict(private=False, open_issues=2, open_prs=1,
+                                                          snapshot_on="2026-12-03", created_on=None)}
+    finally:
+        con.close()
+    dbm.connect(path).close()   # a second open changes nothing
+
+
+def test_select_sorts_stably_and_filters_by_creation_day():
+    rs = [dict(repo="a", open_issues=1, created_on="2026-12-01"), dict(repo="b", open_issues=None, created_on=None),
+          dict(repo="c", open_issues=3, created_on="2026-01-10"), dict(repo="d", open_issues=1, created_on="2026-09-20")]
+    names = lambda **kw: [r["repo"] for r in ghpage.select(rs, ghpage.view_opts(**kw), "2026-12-04")]
+    assert names() == ["a", "b", "c", "d"]
+    assert names(sort="issues") == ["c", "a", "d", "b"]        # ties keep the default order, no count goes last
+    assert names(sort="issues_asc") == ["a", "d", "c", "b"]
+    assert names(created="30d") == ["a", "b"]                  # no creation day yet: kept
+    assert names(created="90d") == ["a", "b", "d"] and names(created="365d") == ["a", "b", "c", "d"]
+    assert names(created="since", since="2026-09-20", sort="issues") == ["a", "d", "b"]
+    assert ghpage.view_opts(created="since", since="2026-13-01") == ghpage.view_opts()   # a bad day: no filter
+    assert ghpage.view_opts(sort="<x>", created="7d", vis="?") == ghpage.view_opts()
+    assert ghpage.cutoff(ghpage.view_opts(created="30d"), "2026-12-04") == "2026-11-05"
+
+
+def test_page_sort_and_created_filter_combine_with_vis(home, tmp_path):
+    db = _with_secret(fake_mnemento_db(tmp_path / "m.db"))
+    p = on(mnemento_db=str(db), mnemento_python=sys.executable, include_private=True)
+    meta = {"reddol18/demo": {**META["reddol18/demo"], "created_on": "2026-10-01"},
+            "reddol18/secret": {**META["reddol18/secret"], "created_on": None}}
+    d = ghpage.build(p, date(2026, 12, 4), meta=meta)
+    assert [r["repo"] for r in d["repos"]] == ["reddol18/demo", "reddol18/secret"]
+    pos = lambda html, name: html.find(f'mono">{name}</span>')
+    html = ghpage.render(d, "en", sort="issues")
+    assert 0 < pos(html, "reddol18/secret") < pos(html, "reddol18/demo")
+    assert '<b class="on">Open issues, most first</b>' in html and "created 2026-10-01" in html
+    # each control's links keep the other controls' state
+    assert 'href="/github?vis=private&amp;sort=issues&amp;lang=en"' in html
+    assert 'href="/github?sort=issues&amp;created=90d&amp;lang=en"' in html
+    assert '<input type="hidden" name="sort" value="issues">' in html
+    html = ghpage.render(d, "en", "all", "issues_asc")
+    assert 0 < pos(html, "reddol18/demo") < pos(html, "reddol18/secret")
+    html = ghpage.render(d, "en", "private", "issues_asc", "90d")
+    assert pos(html, "reddol18/demo") < 0 and pos(html, "reddol18/secret") > 0
+    assert 'href="/github?vis=public&amp;sort=issues_asc&amp;created=90d&amp;lang=en"' in html
+    assert 'href="/github?vis=private&amp;created=90d&amp;lang=en"' in html   # back to the default sort
+    # created in the last 30 days: demo (2026-10-01) leaves, secret (no day yet) stays with a note
+    html = ghpage.render(d, "en", created="30d")
+    assert pos(html, "reddol18/demo") < 0 and pos(html, "reddol18/secret") > 0
+    assert "not collected yet" in html and "1 repo(s) have no creation date yet" in html
+    assert ">Public <span class=\"k\">0</span>" in html   # the vis counts follow the date filter
+    html = ghpage.render(d, "ko", "public", created="since", since="2026-10-02")
+    assert pos(html, "reddol18/demo") < 0 and "이 조건에 맞는 저장소가 없습니다" in html
+    assert 'name="since" value="2026-10-02"' in html and '<b class="on">이 날짜 이후</b>' in html
+    assert 'href="/github?vis=public&amp;lang=ko"' in html   # "any time" drops created and since
+    html = ghpage.render(d, "en", created="since", since="2026-10-01")
+    assert pos(html, "reddol18/demo") > 0
 
 
 def test_page_says_plainly_what_is_missing(home, tmp_path):

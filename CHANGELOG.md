@@ -26,6 +26,12 @@
 - `/github` shows **open issues** (without PRs) and **open PRs** separately. Both come from the same list call
   (`--json nameWithOwner,isPrivate,issues,pullRequests`) and go into a local table, `gh_repo_meta`. No extra call
   ([ADR-0013](docs/adr/0013-private-repos-and-open-counts.md)).
+- `/github` can **sort repos by open issues** (`?sort=issues` most first, `?sort=issues_asc` fewest first; ties keep
+  the views order) and **filter by creation date** (`?created=30d|90d|365d`, or `?created=since&since=YYYY-MM-DD`).
+  Both combine with `?vis=` and every link keeps the other controls. The creation day comes from the
+  `gh api repos/{o}/{r}` answer the daily run already fetches and is stored as `gh_repo_meta.created_on` (the date
+  only; an existing DB gets the column by `ALTER TABLE`). No new call. Repos without the day yet are still shown, with
+  a note (issue #22).
 
 ## 0.2.0 and earlier
 

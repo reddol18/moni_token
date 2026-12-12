@@ -526,6 +526,10 @@ GitHub는 저장소 트래픽(조회, 클론, 유입 경로, 많이 본 페이�
   다른 데이터처럼 이 PC에만 남습니다([ADR-0013](docs/adr/0013-private-repos-and-open-counts.md)).
 - **열린 이슈와 열린 PR을 따로.** 목록 호출이 저장소마다 열린 이슈·열린 PR 수도 주므로, `/github`가 둘을 나눠
   보여 줍니다(GitHub의 `open_issues_count`는 둘을 합친 수). 추가 호출은 없습니다.
+- **정렬과 필터.** `/github`에서 열린 이슈 수로 정렬(`?sort=issues` 많은 순, `?sort=issues_asc` 적은 순)하고, 생성일로
+  거를 수 있습니다(`?created=30d|90d|365d`, 또는 `?created=since&since=YYYY-MM-DD`). `?vis=`와 함께 쓸 수 있습니다.
+  생성일은 위의 `gh api repos/{owner}/{repo}` 응답에서 날짜만 가져와 저장합니다. 아직 생성일이 수집되지 않은 저장소도
+  숨기지 않고 안내와 함께 보여 줍니다.
 - **LLM 없음.** Mnemento의 결정론적 시계열 API(`mnemento.series.ingest`)로 씁니다. 텍스트 입력(ingest)이나 `record`
   도구는 쓰지 않습니다. 다시 받은 날짜는 같은 점을 갱신하므로 같은 날 두 번 돌려도 바뀌는 것이 없고, 빠진 날은 14일
   안이면 다음 실행 때 채워집니다.

@@ -190,7 +190,8 @@ CREATE TABLE IF NOT EXISTS gh_repo_meta (
     private INTEGER NOT NULL,    -- 1 = private repo
     open_issues INTEGER,         -- open issues, PRs not included; NULL when gh gave no count
     open_prs INTEGER,
-    snapshot_on TEXT NOT NULL    -- local day of the run
+    snapshot_on TEXT NOT NULL,   -- local day of the run
+    created_on TEXT              -- issue #22: the repo's creation day (UTC) from `gh api repos/{repo}`; NULL until seen
 );
 CREATE TABLE IF NOT EXISTS cc_local_sessions (
     h TEXT PRIMARY KEY
@@ -220,6 +221,8 @@ PRESERVE = {"calib_manual": "1=1", "limit_obs": "source IN ('usage', 'manual')",
             # issue #21: GitHub keeps only what `since` reaches; the local session hashes outlive the deleted logs
             "gh_commits": "1=1", "gh_commit_fetch": "1=1", "cc_local_sessions": "1=1",
             "gh_repo_meta": "1=1"}   # ADR-0013: cheap to refetch, kept so the page keeps its badges meanwhile
+# (table, [(column, type)]) added after the table first shipped: an existing DB gets them by ALTER TABLE in `connect`
+ADDED_COLUMNS = [("gh_repo_meta", [("created_on", "TEXT")])]   # issue #22
 
 
 def connect(path: Path | str) -> sqlite3.Connection:
@@ -235,13 +238,23 @@ def connect(path: Path | str) -> sqlite3.Connection:
         tables = [n for (n,) in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
         for name, where in PRESERVE.items():
             if name in tables:
-                kept[name] = con.execute(f'SELECT * FROM "{name}" WHERE {where}').fetchall()
+                cur = con.execute(f'SELECT * FROM "{name}" WHERE {where}')
+                kept[name] = ([d[0] for d in cur.description], cur.fetchall())
         for name in tables:
             con.execute(f'DROP TABLE "{name}"')
         con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     con.executescript(SCHEMA)
-    for name, rows in kept.items():
-        if rows:
-            con.executemany(f'INSERT OR IGNORE INTO "{name}" VALUES ({",".join("?" * len(rows[0]))})', rows)
+    for table, cols in ADDED_COLUMNS:   # columns added later to a kept table: a guarded ALTER, no rebuild
+        have = {r[1] for r in con.execute(f'PRAGMA table_info("{table}")')}
+        for col, typ in cols:
+            if col not in have:
+                con.execute(f'ALTER TABLE "{table}" ADD COLUMN {col} {typ}')
+    for name, (cols, rows) in kept.items():
+        if rows:   # by column name, so rows kept from an older layout still fit
+            now = {r[1] for r in con.execute(f'PRAGMA table_info("{name}")')}
+            idx = [i for i, c in enumerate(cols) if c in now]
+            names = ",".join(f'"{cols[i]}"' for i in idx)
+            con.executemany(f'INSERT OR IGNORE INTO "{name}" ({names}) VALUES ({",".join("?" * len(idx))})',
+                            [tuple(r[i] for i in idx) for r in rows])
     con.commit()
     return con
