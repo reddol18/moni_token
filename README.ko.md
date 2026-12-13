@@ -98,12 +98,13 @@ moni_token은 Claude Code의 로컬 로그를 읽어서 이 질문에 답합니�
 
 ### 부가기능 (선택, 기본은 꺼짐)
 
-본 기능은 로컬 로그만 읽습니다. 아래 두 부가기능은 켰을 때만 동작하며, 본인 계정의 값을 읽기 전용으로 가져옵니다. 로컬 데이터는 어디에도 보내지 않습니다.
+본 기능은 로컬 로그만 읽습니다. 아래 부가기능은 켰을 때만(LangGraph 상황판은 그래프를 등록했을 때만) 동작하며, 읽기 전용입니다. 로컬 데이터는 어디에도 보내지 않습니다.
 
 | 부가기능 | 보이는 곳 | 하는 일 |
 |---|---|---|
 | [AWS 비용](#선택-상태줄에-aws-비용) | 상태줄, 사용량 페이지 카드 | 이번 달 누적 예상 비용과 예측치. 무료 AWS CLI 호출 3종만 사용하고 유료 API는 코드에서 막음 |
 | [GitHub 트래픽](#선택-github-트래픽) | 별도 `/github` 페이지 | 공개 저장소(비공개는 선택)의 일별 조회·클론, 상위 유입 경로·페이지, 스타·포크를 하루 한 번 Mnemento에 쌓아, GitHub의 14일 보관 기간이 지나도 추이를 볼 수 있음 |
+| [LangGraph 상황판](#선택-langgraph-상황판) | `/lg` 페이지, `lg pending` CLI | 각 프로젝트가 직접 실행하는 LangGraph 그래프의 주간 표·전체 그래프·대기 목록. SQLite 체크포인트에서 합의된 `board` 채널만 읽기 전용으로 읽고, 그래프를 실행하지 않음. 그래프를 등록하면 보임 |
 
 ## 기존 도구와의 차이
 
@@ -614,6 +615,28 @@ GitHub의 클론 수에는 내가 한 클론도 들어 있습니다. 트래픽 A
   저장하는 것은 저장소별 UTC 날짜당 커밋 수뿐이며(moni_token 자체 `usage.db`의 `gh_commits`), SHA·메시지·작성자는
   메모리에서 버립니다.
 
+## 선택: LangGraph 상황판
+
+**각 프로젝트가 직접 실행하는** LangGraph 그래프를 보여 줍니다(이슈 https://github.com/reddol18/moni_token/issues/26,
+[ADR-0014](docs/adr/0014-langgraph-board.md)). moni_token은 그래프를 실행하지 않고, 노드 코드를 import하지 않고,
+재개 명령을 실행하지 않으며, LLM·네트워크를 부르지 않습니다. 판단은 대화형 Claude Code 세션이 합니다: 그래프가
+`interrupt()`에서 멈추면 세션이 대기 목록을 보고 판단한 뒤 소유 프로젝트의 재개 명령을 실행합니다.
+
+- **등록**: JSON 명세(노드, 간선, 요일, 그래프 사이 의존, 체크포인트 파일, 표시용 재개 명령)를
+  `moni-token lg register graph.json --session <id>`로 등록. `lg list`, `lg show <id>`, `lg unregister <id>`.
+  예시 [`docs/langgraph/example-graph.json`](docs/langgraph/example-graph.json), 안내
+  [`docs/langgraph-register.md`](docs/langgraph-register.md).
+- **만들기**: 소유 프로젝트에서 도우미 라이브러리 `moni_token.lg` 사용(`uv add "moni-token[langgraph]"`). 합의된
+  `board` 채널 `{노드: {status, at, reason 40자 이하}}`를 관리하고, 실패 노드(`lg.Fail` 사유 또는 예외 클래스 이름만)를
+  기록하며, 판단·사람 노드는 `interrupt()` 전에 대기로 표시합니다.
+- **보기**: `/lg`(주간 표: ✅ 완료, ⏸ 대기, ❌ 실패, 🕒 예정, ○ 기록 없음, — 해당 없음, 주 선택, 프로젝트·세션 필터),
+  `/lg/graph`(그래프 사이 의존까지 이은 전체 그래프, 서버에서 그린 SVG), `/lg/pending`(대기 노드와 복사할 재개 명령).
+- **SessionStart 훅**: `moni-token lg pending --one-line`은 `⏸ 대기 3건`(영어 `⏸ 3 waiting`)을 출력하고, 대기가
+  없으면 아무것도 출력하지 않습니다. `--json`은 graph, thread, node, label, reason, at, resume_command.
+- **읽는 것**: 스레드마다 최신 체크포인트를 읽기 전용으로 열고(`sqlite3` `mode=ro`, `-wal` 파일이 없으면
+  `immutable=1`), 그 안의 `board` 채널만 꺼냅니다. 상태 속 객체는 다시 만들지 않고 pickle 블롭은 읽지 않습니다.
+  페이지에는 노드·상태·시각·짧은 사유만 나옵니다. langgraph 1.3.3, langgraph-checkpoint-sqlite 3.2.0으로 시험.
+  `langgraph` 추가 기능이 없으면 페이지가 그 사실과 일정만 보여 줍니다.
 ## 내 데이터 없이 써 보기
 
 ```powershell

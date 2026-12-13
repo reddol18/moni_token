@@ -1,0 +1,16 @@
+{
+  "graph_id": "example.thursday",
+  "title": "목요일 흐름 (예시)",
+  "owner": {"project": "E:/claude-dev/base/fund_agent"},
+  "checkpoint_db": "data/langgraph/checkpoints.sqlite",
+  "thread": "date",
+  "nodes": [
+    {"id": "jobs", "label": "채용 공고 확인", "kind": "rule", "days": ["mon", "thu"]},
+    {"id": "review", "label": "공고 검토", "kind": "judge", "days": ["mon", "thu"]},
+    {"id": "morning", "label": "아침 루틴", "kind": "human", "days": ["mon", "tue", "wed", "thu", "fri"]},
+    {"id": "close", "label": "마감 루틴", "kind": "rule", "days": ["mon", "tue", "wed", "thu", "fri"]}
+  ],
+  "edges": [["jobs", "review"], ["review", "morning"], ["morning", "close"]],
+  "depends_on": [{"node": "review", "after": "example.scan:scan"}],
+  "resume_command": "uv run --project E:/claude-dev/base/fund_agent fund-pipeline resume {thread} {node}"
+}

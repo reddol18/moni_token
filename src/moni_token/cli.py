@@ -115,8 +115,28 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry-run", action="store_true", help="collect: fetch and print the rows, write nothing")
     p.add_argument("--at", default="09:00", help="install-task: daily start time HH:MM (local)")
     p.add_argument("--no-battery", action="store_true", help="install-task: don't run while on battery")
+    p = sub.add_parser("lg", help="LangGraph board (issue #26, ADR-0014): register graphs your projects run, list "
+                                  "what waits for a session. moni_token never runs a graph or its resume command")
+    lsub = p.add_subparsers(dest="lg_cmd", required=True)
+    x = lsub.add_parser("register", help="validate a graph spec (JSON) and store it")
+    x.add_argument("file", type=Path)
+    x.add_argument("--project", help="owning project folder (default: the spec's owner.project, else this folder)")
+    x.add_argument("--session", help="Claude Code session id that designed the graph (optional)")
+    x.add_argument("--force", action="store_true", help="replace a graph_id registered by another project")
+    x = lsub.add_parser("list", help="registered graphs")
+    x.add_argument("--json", action="store_true")
+    x = lsub.add_parser("show", help="one registered spec")
+    x.add_argument("graph_id")
+    x = lsub.add_parser("unregister", help="remove a registered spec (the owner's checkpoints are untouched)")
+    x.add_argument("graph_id")
+    x = lsub.add_parser("pending", help="nodes waiting for a session, across all graphs")
+    g = x.add_mutually_exclusive_group()
+    g.add_argument("--one-line", action="store_true", help="for SessionStart hooks: '⏸ N waiting' in the output language, nothing when 0")
+    g.add_argument("--json", action="store_true", help="graph, thread, node, reason, at, resume_command")
+    x.add_argument("--project", help="only graphs owned by this project folder")
+    x.add_argument("--session", help="only graphs registered with this session id")
     p = sub.add_parser("open", help="open a local page (map, usage, accuracy); starts the map server if needed")
-    p.add_argument("page", choices=["map", "usage", "accuracy", "github"])
+    p.add_argument("page", choices=["map", "usage", "accuracy", "github", "lg"])
     p.add_argument("--port", type=int, default=4990)
     p.add_argument("--no-browser", action="store_true", help="print the URL only")
     p = sub.add_parser("setup", help="plugin setup (ADR-0009): status line in ~/.claude/settings.json, or the "
@@ -146,6 +166,8 @@ def main(argv: list[str] | None = None) -> int:
         print(msg)
         return 0 if ok else 1
 
+    if a.cmd == "lg":
+        return lg_main(a, resolve_lang(a.lang))
     if a.cmd == "cloud":
         return cloud_main(a.action, resolve_lang(a.lang))
     if a.cmd == "gh-traffic":
@@ -312,6 +334,87 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "suggest-floor":
         v = suggest_floor(con, now_ms())
         print("no data" if v is None else f"p75 of active 15-min windows (7 days): ${v:.2f}")
+    return 0
+
+
+def _out(text: str) -> None:
+    """UTF-8 to stdout whatever the console code page (hooks read UTF-8; cp949 has no '⏸')."""
+    import sys
+    sys.stdout.flush()
+    sys.stdout.buffer.write((text + "\n").encode("utf-8"))
+    sys.stdout.flush()
+
+
+def lg_main(a, lang: str) -> int:
+    """issue #26 (ADR-0014). Reads specs and the board channel only; runs nothing."""
+    from . import lgread, lgspec
+    if a.lg_cmd == "register":
+        try:
+            raw = json.loads(a.file.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as e:
+            _out(t("cli.lg.read_fail", lang, file=str(a.file), err=type(e).__name__))
+            return 2
+        spec, err, action = lgspec.register(raw, project=a.project, session=a.session, force=a.force)
+        if spec is None:
+            _out(t("cli.lg.invalid", lang, n=len(err)))
+            for e in err:
+                _out("  - " + e)
+            return 2
+        _out(t("cli.lg." + action, lang, graph=spec["graph_id"], n=len(spec["nodes"]), path=str(
+            lgspec.spec_path(spec["graph_id"]))))
+        _out("  " + t("cli.lg.owner", lang, project=spec["owner"]["project"],
+                      session=spec["owner"].get("session") or "-"))
+        if not Path(spec["checkpoint_db"]).is_file():
+            _out("  " + t("cli.lg.no_db_yet", lang, path=spec["checkpoint_db"]))
+        return 0
+    if a.lg_cmd in ("show", "unregister"):
+        if not lgspec.graph_id_ok(a.graph_id):
+            _out(t("cli.lg.unknown", lang, graph=a.graph_id))
+            return 2
+        if a.lg_cmd == "unregister":
+            ok = lgspec.unregister(a.graph_id)
+            _out(t("cli.lg.removed" if ok else "cli.lg.unknown", lang, graph=a.graph_id))
+            return 0 if ok else 1
+        s = lgspec.load(a.graph_id)
+        if s is None:
+            _out(t("cli.lg.unknown", lang, graph=a.graph_id))
+            return 1
+        _out(json.dumps(s, ensure_ascii=False, indent=2))
+        return 0
+    specs, bad = lgspec.load_all()
+    if a.lg_cmd == "list":
+        if a.json:
+            _out(json.dumps([dict(graph_id=s["graph_id"], title=s["title"], owner=s["owner"], nodes=len(s["nodes"]),
+                                  depends_on=len(s["depends_on"]), registered_at=s.get("registered_at"))
+                             for s in specs], ensure_ascii=False))
+            return 0
+        if not specs:
+            _out(t("cli.lg.none", lang))
+        for s in specs:
+            _out(f"{s['graph_id']:<24} {s['title']}  ({len(s['nodes'])} nodes, "
+                 f"{len(s['depends_on'])} cross deps)  {s['owner'].get('project', '')}"
+                 + (f"  session {s['owner']['session'][:8]}" if s["owner"].get("session") else ""))
+        for f in bad:
+            _out(t("cli.lg.bad_file", lang, file=f))
+        return 0
+    specs = lgread.select(specs, a.project or "", a.session or "")
+    items = lgread.pending(specs, {s["graph_id"]: lgread.read_boards(s) for s in specs})
+    if a.json:
+        _out(json.dumps([{k: x[k] for k in ("graph", "thread", "node", "label", "reason", "at", "resume_command")}
+                         for x in items], ensure_ascii=False))
+        return 0
+    from .lgpage import one_line
+    if a.one_line:
+        line = one_line(len(items), lang)
+        if line:
+            _out(line)
+        return 0
+    if not items:
+        _out(t("cli.lg.p_none", lang))
+    for x in items:
+        _out(f"⏸ {x['graph']}  {x['thread']}  {x['label']} ({x['node']})" + (f": {x['reason']}" if x["reason"] else ""))
+        if x["resume_command"]:
+            _out("    " + x["resume_command"])
     return 0
 
 

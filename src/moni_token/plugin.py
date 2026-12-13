@@ -23,7 +23,7 @@ from . import __version__, config
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 4990
-PAGES = {"map": "/", "usage": "/usage", "accuracy": "/accuracy", "github": "/github"}
+PAGES = {"map": "/", "usage": "/usage", "accuracy": "/accuracy", "github": "/github", "lg": "/lg"}
 OUR_EXE = re.compile(r'^\s*("[^"]*moni-token-statusline(?:\.exe)?"|\S*moni-token-statusline(?:\.exe)?)')
 
 

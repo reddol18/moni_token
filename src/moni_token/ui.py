@@ -92,6 +92,9 @@ def shell_html(current: str, base: str = "", lang: str = "ko") -> str:
         from .settings import load_gh_traffic_params
         if load_gh_traffic_params().enabled:
             gh = tab("github", "/github", "p.nav.github")
+        from .lgspec import any_registered   # issue #26: the LangGraph board, once a graph is registered
+        if any_registered() or current == "lg":
+            gh += tab("lg", "/lg", "p.nav.lg")
     toggle = "" if base else (f'<button type="button" onclick="toggleLang()" lang="{other}" '
                               f'aria-label="{escape(t("p.lang_aria", lang))}">{NATIVE[other]}</button>')
     return (f'<header class="shell"><span class="brand">moni_token</span><nav>{tab("map", base + "/", "p.nav.map")}'

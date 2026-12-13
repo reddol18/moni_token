@@ -2,6 +2,20 @@
 
 ## 0.3.0 — unreleased
 
+- **LangGraph board** (issue https://github.com/reddol18/moni_token/issues/26,
+  [ADR-0014](docs/adr/0014-langgraph-board.md)). Graphs stay in, and are run by, their owning projects; moni_token
+  runs nothing, calls no LLM and no network.
+  - `moni-token lg register|list|show|unregister`: a validated JSON graph spec registry in
+    `~/.moni_token/langgraph/graphs/` (nodes, edges, weekdays, cross-graph `depends_on`, checkpoint file, a resume
+    command shown as text). Guide: [`docs/langgraph-register.md`](docs/langgraph-register.md).
+  - `moni_token.lg` helper library for owning projects (`moni-token[langgraph]` extra): builds a StateGraph from a spec,
+    keeps the agreed `board` channel, marks judge / human nodes waiting before `interrupt()`, `resume()` and `pending()`.
+  - Pages `/lg` (weekly table, week picker, project / session filters), `/lg/graph` (global graph with cross-graph
+    dependencies, server-rendered SVG) and `/lg/pending` (waiting nodes with the resume command to copy); a LangGraph
+    tab once a graph is registered; `open lg`.
+  - `moni-token lg pending --one-line` for SessionStart hooks (`⏸ 대기 N건`, nothing when 0) and `--json`.
+  - Checkpoints are read read-only and only their `board` channel is decoded (no objects rebuilt, no pickle). Tested
+    with langgraph 1.3.3 / langgraph-checkpoint-sqlite 3.2.0.
 - **Claude Code plugin.** Install with `/plugin marketplace add reddol18/moni_token` and
   `/plugin install moni-token@moni-token`. It adds four commands:
   - `/moni-token:install-task` registers the scheduled tasks (Windows).

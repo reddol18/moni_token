@@ -99,12 +99,13 @@ The cause and its numbers are facts from the logs; the interpretation is labelle
 
 ### Add-ons (optional, off by default)
 
-The core reads local logs only. The two add-ons below run only when you turn them on, read your own account's numbers read-only, and send no local data anywhere.
+The core reads local logs only. The add-ons below run only when you turn them on (the LangGraph board: once you register a graph), read only, and send no local data anywhere.
 
 | Add-on | Where it shows | What it does |
 |---|---|---|
 | [AWS cost](#optional-aws-cost-in-the-status-line) | status line, a card on the usage page | Month-to-date estimated charges and the forecast. Uses only three free AWS CLI calls; paid APIs are refused in code |
 | [GitHub traffic](#optional-github-traffic) | a separate `/github` page | Daily views and clones, top referrers and paths, stars and forks of your public repos (private ones optional), stored once a day in Mnemento so the history outlives GitHub's 14-day window |
+| [LangGraph board](#optional-langgraph-board) | `/lg` pages, `lg pending` CLI | Weekly status table, global graph and pending list for LangGraph graphs your own projects run. Reads only an agreed `board` channel from their SQLite checkpoints, read-only; never runs a graph. Shown once a graph is registered |
 
 ## How it differs from existing tools
 
@@ -634,6 +635,30 @@ repo's daily chart on `/github` has a row of marks under the bars for the days w
   day minus 2 days. Only commits per UTC day per repo are stored, in moni_token's own `usage.db` (`gh_commits`); SHAs,
   messages and authors are dropped in memory.
 
+## Optional: LangGraph board
+
+For LangGraph graphs that **your own projects run** (issue https://github.com/reddol18/moni_token/issues/26,
+[ADR-0014](docs/adr/0014-langgraph-board.md)). moni_token never runs a graph, never imports your node code, never
+executes your resume command and calls no LLM and no network. Judgement happens in an interactive Claude Code
+session: the graph stops at `interrupt()`, the session reads the pending list, decides, and runs your project's
+resume command.
+
+- **Register** a JSON spec (nodes, edges, weekdays, cross-graph dependencies, the checkpoint file, a resume command
+  to display): `moni-token lg register graph.json --session <id>`, then `lg list`, `lg show <id>`,
+  `lg unregister <id>`. Example: [`docs/langgraph/example-graph.json`](docs/langgraph/example-graph.json); guide:
+  [`docs/langgraph-register.md`](docs/langgraph-register.md).
+- **Build** the graph in your project with the helper library `moni_token.lg` (`uv add "moni-token[langgraph]"`): it
+  keeps the agreed `board` channel `{node: {status, at, reason <= 40 chars}}`, marks failed nodes (the `lg.Fail` reason
+  or only the exception's class name), and makes judge / human nodes mark themselves waiting before `interrupt()`.
+- **Look**: `/lg` (weekly table: ✅ done, ⏸ waiting, ❌ failed, 🕒 scheduled, ○ no record, — not scheduled; week
+  picker; project and session filters), `/lg/graph` (all graphs with cross-graph dependencies, server-rendered SVG),
+  `/lg/pending` (waiting nodes with the resume command to copy).
+- **SessionStart hook**: `moni-token lg pending --one-line` prints `⏸ 3 waiting` (`⏸ 대기 3건` in Korean) and nothing
+  when nothing waits; `--json` lists graph, thread, node, label, reason, at, resume_command.
+- **What is read**: the latest checkpoint per thread, opened read-only (`sqlite3` `mode=ro`, `immutable=1` when no
+  `-wal` file exists), and in it only the `board` channel; objects in your state are never rebuilt and pickle blobs are
+  never loaded. Only node, status, time and a short reason reach a page. Tested with langgraph 1.3.3 and
+  langgraph-checkpoint-sqlite 3.2.0. Without the `langgraph` extra the page shows the schedule and says so.
 ## Try it without your own data
 
 ```powershell
