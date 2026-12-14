@@ -199,11 +199,11 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
             try:
                 now = int(time.time() * 1000)
                 if path == "/api/launch/open":
-                    res = ln.launch(con, root, body["projects"], body.get("label"), now)
+                    res = ln.launch(con, root, body["projects"], body.get("label"), now, projects=projects)
                 elif path == "/api/launch/reopen":
-                    res = ln.reopen(con, root, body["id"], now)
+                    res = ln.reopen(con, root, body["id"], now, projects=projects)
                 elif path == "/api/launch/add":
-                    res = ln.add(con, root, body["id"], body["projects"], now)
+                    res = ln.add(con, root, body["id"], body["projects"], now, projects=projects)
                 elif path == "/api/launch/rename":
                     ln.rename(con, body["id"], body["label"])
                     res = dict(id=body["id"])

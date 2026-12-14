@@ -71,3 +71,11 @@ def con(tmp_path):
     c = connect(tmp_path / "usage.db")
     yield c
     c.close()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_vscode_extensions(tmp_path, monkeypatch):
+    """Issue #28: no test reads or writes the real ~/.vscode/extensions; the launcher sees "extension not installed"
+    unless a test installs it into this temporary folder."""
+    from moni_token import vscodeext
+    monkeypatch.setattr(vscodeext, "extensions_dir", lambda: tmp_path / "vscode-extensions")

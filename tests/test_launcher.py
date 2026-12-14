@@ -26,6 +26,7 @@ def home(tmp_path, monkeypatch):
     h = tmp_path / "home"
     h.mkdir()
     monkeypatch.setenv("MONI_TOKEN_HOME", str(h))
+    monkeypatch.setenv("MONI_TOKEN_PROJECTS", str(tmp_path / "projects"))   # never the real Claude Code logs
     return h
 
 
@@ -134,21 +135,113 @@ def test_workspace_file_contents(root, home):
     assert doc["folders"] == [{"name": "alpha", "path": a}, {"name": "beta", "path": b}]
     assert doc["settings"]["terminal.integrated.defaultLocation"] == "editor"
     tasks = doc["tasks"]["tasks"]
-    assert doc["tasks"]["version"] == "2.0.0" and [t["label"] for t in tasks] == ["claude: alpha", "claude: beta"]
-    for t, path, args in zip(tasks, (a, b), ([], ["-c"])):
+    assert doc["tasks"]["version"] == "2.0.0"
+    assert [t["label"] for t in tasks] == ["alpha", "beta", ln.OPEN_ALL]   # issue #29
+    strong = lambda n: {"value": n, "quoting": "strong"}   # noqa: E731
+    for t, path, args in zip(tasks, (a, b), (["-n", strong("alpha")], ["-c", "-n", strong("beta")])):
         assert t["type"] == "shell" and t["command"] == "claude" and t["args"] == args
-        assert t["options"] == {"cwd": path} and t["runOptions"]["runOn"] == "folderOpen"
+        assert t["options"] == {"cwd": path} and "runOn" not in t["runOptions"]
         assert t["presentation"]["panel"] == "dedicated" and t["isBackground"] is True
     plat = "windows" if sys.platform == "win32" else "linux" if sys.platform.startswith("linux") else "osx"
     prof = doc["settings"][f"terminal.integrated.profiles.{plat}"]
-    assert list(prof) == ["claude: alpha", "claude: beta"]
-    assert prof["claude: beta"]["args"][-1].endswith("claude -c") and b in prof["claude: beta"]["args"][-1]
+    assert list(prof) == ["alpha", "beta"]
+    assert prof["alpha"]["args"][-1].endswith("claude -n 'alpha'")
+    assert prof["beta"]["args"][-1].endswith("claude -c -n 'beta'") and b in prof["beta"]["args"][-1]
     assert "task.allowAutomaticTasks" not in json.dumps(doc)   # application-scoped in VS Code: never set by a file
     p = ln.write_workspace("launch-x", doc)
     assert p == home / "workspaces" / "launch-x.code-workspace" and json.loads(p.read_text("utf-8")) == doc
     for bad in ("../x", "a b", "", "x" * 61, "con.txt"):
         with pytest.raises(ln.LaunchError):
             ln.workspace_path(bad)
+
+
+def test_session_name_is_the_folder_name_and_cannot_break_out_of_quotes(tmp_path):
+    """issue #29: `-n <name>` goes as a strongly quoted task argument and as a single-quoted word in the fallback
+    profile's command line; a name with a quote or a leading `-` never gets that far."""
+    r = tmp_path / "base"
+    (r / "my app.v2").mkdir(parents=True)
+    doc = ln.workspace_doc(ln.check_root(str(r)), [("my app.v2", "continue")])
+    t = doc["tasks"]["tasks"][0]
+    assert t["label"] == "my app.v2" and t["args"] == ["-c", "-n", {"value": "my app.v2", "quoting": "strong"}]
+    (cmd,) = [p["args"][-1] for p in next(v for k, v in doc["settings"].items() if ".profiles." in k).values()]
+    assert cmd.endswith("; claude -c -n 'my app.v2'") or cmd.endswith("&& exec claude -c -n 'my app.v2'")
+    for bad in ("it's", "a\"b", "-n", "--dangerously-skip-permissions", "a`b", "a$b", "a;b", "\u2019x"):
+        assert not ln.name_ok(bad)
+        with pytest.raises(ln.LaunchError):
+            ln._profile("C:/x", bad, "new")
+
+
+def test_exactly_one_automatic_task_starts_every_project_side_by_side(root):
+    """issue #29: several `runOn: folderOpen` tasks in one workspace file started only one terminal; now a single
+    compound task (no command, only dependsOn) is the automatic one."""
+    doc = ln.workspace_doc(ln.check_root(str(root)), [("alpha", "new"), ("beta", "continue"), ("gamma", "new")])
+    tasks = doc["tasks"]["tasks"]
+    auto = [t for t in tasks if t.get("runOptions", {}).get("runOn") == "folderOpen"]
+    assert len(auto) == 1 and auto[0] is tasks[-1]
+    c = auto[0]
+    assert c["label"] == ln.OPEN_ALL and c["dependsOn"] == ["alpha", "beta", "gamma"]
+    assert c["dependsOrder"] == "parallel" and "command" not in c and "type" not in c
+    assert not ln.name_ok(ln.OPEN_ALL)   # cannot be a folder's task label
+    for t in tasks[:-1]:
+        assert t["presentation"]["panel"] == "dedicated" and t["runOptions"] == {"instanceLimit": 1}
+
+
+def _log(projects: Path, folder: Path, age_s: float, name: str = "s1.jsonl") -> Path:
+    """A main-session log file for `folder` last written `age_s` seconds before NOW (content irrelevant)."""
+    from moni_token.agentmap import _encode_dir
+    f = projects / _encode_dir(str(folder)) / name
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text("{}\n")
+    os.utime(f, (NOW / 1000 - age_s, NOW / 1000 - age_s))
+    return f
+
+
+def test_session_live_uses_the_agent_maps_running_window_and_main_logs_only(root, tmp_path):
+    from moni_token.agentmap import RUNNING_MS
+    projects, r = tmp_path / "projects", ln.check_root(str(root))
+    a, b = r / "alpha", r / "beta"
+    assert not ln.session_live(projects, a, NOW)                    # no log folder at all
+    _log(projects, a, RUNNING_MS / 1000 + 5)
+    assert not ln.session_live(projects, a, NOW)                    # last write older than the window
+    _log(projects, a, 30, "s2.jsonl")
+    assert ln.session_live(projects, a, NOW)                        # one session written 30 s ago
+    sub = _log(projects, b, 600)
+    fresh = sub.parent / "s1" / "subagents" / "agent-x.jsonl"       # a subagent log: not a main session
+    fresh.parent.mkdir(parents=True)
+    fresh.write_text("{}\n")
+    os.utime(fresh, (NOW / 1000, NOW / 1000))
+    (sub.parent / "notes.txt").write_text("x")
+    os.utime(sub.parent / "notes.txt", (NOW / 1000, NOW / 1000))
+    assert not ln.session_live(projects, b, NOW)
+
+
+def test_continue_on_a_live_session_opens_a_new_one_and_says_so(root, home, tmp_path):
+    projects, con, runs = tmp_path / "projects", connect(home / "u.db"), Runs()
+    r = ln.check_root(str(root))
+    _log(projects, r / "beta", 20)                                  # beta's last session is running elsewhere
+    _log(projects, r / "gamma", 20)                                 # so is gamma's, but gamma is asked as new
+    _log(projects, r / "alpha", 3600)                               # alpha's is old: continue it
+    res = ln.launch(con, str(root), [{"name": "alpha", "mode": "continue"}, {"name": "beta", "mode": "continue"},
+                                     {"name": "gamma"}], None, NOW, CODE, runs)
+    assert res["switched"] == ["beta"]
+    doc = json.loads(Path(res["workspace"]).read_text("utf-8"))
+    args = {t["label"]: t["args"] for t in doc["tasks"]["tasks"] if "args" in t}
+    assert args["alpha"][0] == "-c" and "-c" not in args["beta"] and "-c" not in args["gamma"]
+    prof = next(v for k, v in doc["settings"].items() if ".profiles." in k)
+    assert prof["beta"]["args"][-1].endswith("claude -n 'beta'")    # the fallback profile follows the guard
+    assert ln.history(con)[0]["projects"][1] == {"name": "beta", "mode": "continue"}   # the owner's choice is kept
+    # re-open: checked again; once beta's session has gone quiet it is continued again
+    assert ln.reopen(con, str(root), res["id"], NOW, CODE, runs)["switched"] == ["beta"]
+    assert ln.reopen(con, str(root), res["id"], NOW + 10 * 60_000, CODE, runs)["switched"] == []
+    # add: only the added projects are reported (an open window's own sessions are the live ones)
+    (root / "delta").mkdir()
+    _log(projects, r / "delta", 10)
+    res2 = ln.add(con, str(root), res["id"], [{"name": "delta", "mode": "continue"}], NOW, CODE, runs)
+    assert res2["switched"] == ["delta"]
+    doc = json.loads(Path(res2["workspace"]).read_text("utf-8"))
+    args = {t["label"]: t["args"] for t in doc["tasks"]["tasks"] if "args" in t}
+    assert "-c" not in args["beta"] and "-c" not in args["delta"]   # written as new, reported only for delta
+    con.close()
 
 
 # --- the one process --------------------------------------------------------------------------------------------------
@@ -256,7 +349,8 @@ def test_reopen_add_rename_delete(root, home):
     assert res["added"] == ["gamma"] and len(runs.calls) == 3
     doc = json.loads(ws.read_text("utf-8"))
     assert [f["name"] for f in doc["folders"]] == ["alpha", "gamma"]
-    assert [t["label"] for t in doc["tasks"]["tasks"]] == ["claude: alpha", "claude: gamma"]
+    assert [t["label"] for t in doc["tasks"]["tasks"]] == ["alpha", "gamma", ln.OPEN_ALL]
+    assert doc["tasks"]["tasks"][-1]["dependsOn"] == ["alpha", "gamma"]
     assert ln.get(con, lid)["projects"][-1] == {"name": "gamma", "mode": "continue"}
     with pytest.raises(ln.LaunchError) as e:
         ln.add(con, str(root), lid, [{"name": "gamma"}], NOW, CODE, runs)
@@ -361,7 +455,7 @@ def server(home, tmp_path, monkeypatch):
     srv.server_close()
 
 
-def test_page_and_actions_end_to_end(server, root, home):
+def test_page_and_actions_end_to_end(server, root, home, tmp_path):
     req, post, runs = server
     s, html = req("GET", "/launch?lang=en")
     assert s == 200 and 'href="/launch?lang=en" aria-current=page' in html and "Set the root folder first." in html
@@ -381,10 +475,16 @@ def test_page_and_actions_end_to_end(server, root, home):
     assert post("/api/launch/open", {"projects": [{"name": "alpha"}], "cmd": "calc"})[0] == 400
     assert runs.calls == []
     s, d = post("/api/launch/open", {"projects": [{"name": "alpha"}, {"name": "beta", "mode": "continue"}]})
-    assert s == 200 and set(d) == {"id", "workspace"} and len(runs.calls) == 1
+    assert s == 200 and set(d) == {"id", "workspace", "switched", "ext"} and d["switched"] == [] and len(runs.calls) == 1
+    assert d["ext"] is False   # conftest: no extension in the temporary extensions folder
     argv, kw = runs.calls[0]
     assert argv == [*CODE, str(Path(d["workspace"]).resolve())] and kw["shell"] is False
-    s, d2 = post("/api/launch/add", {"id": d["id"], "projects": [{"name": "gamma"}]})
+    from moni_token.agentmap import _encode_dir                    # issue #29: gamma's last session is running
+    lg = tmp_path / "projects" / _encode_dir(str((root / "gamma").resolve())) / "s.jsonl"
+    lg.parent.mkdir(parents=True)
+    lg.write_text("{}\n")
+    s, d2 = post("/api/launch/add", {"id": d["id"], "projects": [{"name": "gamma", "mode": "continue"}]})
+    assert s == 200 and d2["switched"] == ["gamma"]
     assert s == 200 and d2["added"] == ["gamma"] and len(runs.calls) == 2
     assert post("/api/launch/add", {"id": d["id"], "projects": [{"name": "gamma"}]})[0] == 409
     assert post("/api/launch/rename", {"id": d["id"], "label": "morning"})[0] == 200

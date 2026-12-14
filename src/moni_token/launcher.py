@@ -4,7 +4,14 @@ The map server's /launch page calls this. What it does, and nothing more:
 
 - lists the immediate subfolders of the configured root ([launcher] root), with the activity moni_token already has;
 - writes a multi-root `.code-workspace` file under ~/.moni_token/workspaces/ with one `claude` task per project
-  (`runOptions.runOn: "folderOpen"`) and a `claude: <name>` terminal profile as a manual fallback;
+  (`claude -n <name>` or `claude -c -n <name>`, labelled with the folder name), one compound task that depends on
+  all of them and is the only one with `runOptions.runOn: "folderOpen"`, and a terminal profile per project as a
+  manual fallback;
+- always writes a `moniToken.launch` settings block (name, cwd, args per terminal) for the launcher's VS Code extension
+  (issue #28, ADR-0017); when that extension is installed the compound task is left out, the extension starts the
+  terminals (also for projects added to an open window);
+- opens a "continue" project as a new session when its last session is still running (the agent map's RUNNING_MS,
+  from the log files' mtimes only), so two processes never share one session;
 - starts the VS Code CLI on that file: a fixed executable (Code.exe + its cli.js, the same pair `code.cmd` runs),
   the arguments as a list, never through a shell, no other command;
 - keeps the recent launches in usage.db (`launches`).
@@ -22,7 +29,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import config
+from . import config, vscodeext
+from .agentmap import RUNNING_MS, _encode_dir
 
 NAME_RX = re.compile(r"\.?\w[\w.\- ]{0,99}")   # a project folder name the launcher accepts (Unicode letters allowed)
 WS_RX = re.compile(r"[A-Za-z0-9_-]{1,60}")      # a workspace file name we write
@@ -171,10 +179,20 @@ def _posix(p: Path) -> str:
     return str(p).replace("\\", "/")
 
 
-def _profile(path: str, mode: str) -> tuple[str, dict]:
+def _claude_args(name: str, mode: str) -> list[str]:
+    """claude's arguments: `-n <name>` names the session after the folder (prompt box, /resume list, terminal title,
+    issue #29); `-c` continues the last session in the folder."""
+    return (["-c"] if mode == "continue" else []) + ["-n", name]
+
+
+def _profile(path: str, name: str, mode: str) -> tuple[str, dict]:
     """The manual fallback: a terminal profile that starts claude in the folder. `path` passed the guard (an
-    accepted name under a root with none of ROOT_BAD), so it cannot close the quotes."""
-    cmd = "claude -c" if mode == "continue" else "claude"
+    accepted name under a root with none of ROOT_BAD) and `name` passed name_ok (letters, digits, `_ . -` and
+    spaces, no leading `-`), so neither can close the single quotes."""
+    if not name_ok(name):
+        raise LaunchError("name")
+    *flags, _ = _claude_args(name, mode)
+    cmd = " ".join(["claude", *flags, f"'{name}'"])
     if WIN:
         return "windows", dict(path="powershell.exe", overrideName=True, icon="terminal",
                                args=["-NoLogo", "-NoExit", "-Command",
@@ -184,28 +202,116 @@ def _profile(path: str, mode: str) -> tuple[str, dict]:
 
 
 def _task(name: str, path: str, mode: str) -> dict:
-    return {"label": f"claude: {name}", "type": "shell", "command": "claude",
-            "args": ["-c"] if mode == "continue" else [], "options": {"cwd": path},
+    # A "shell" task: VS Code joins command and args into one command line, so the name goes with strong quoting
+    # (single quotes in PowerShell and sh); name_ok leaves no quote character in it. No `runOn` of its own: the one
+    # compound task (OPEN_ALL) starts them all (issue #29).
+    *flags, _ = _claude_args(name, mode)
+    args = flags + [{"value": name, "quoting": "strong"}]
+    return {"label": name, "type": "shell", "command": "claude",
+            "args": args, "options": {"cwd": path},
             "isBackground": True, "problemMatcher": [],
             "presentation": {"reveal": "always", "panel": "dedicated", "focus": False, "echo": False,
                              "clear": False, "showReuseMessage": False},
+            "runOptions": {"instanceLimit": 1}}
+
+
+# The single automatic task. A ':' never occurs in a folder name name_ok accepts, so it cannot clash with a project
+# task's label.
+OPEN_ALL = "moni_token: open all"
+
+
+def _open_all(labels: list[str]) -> dict:
+    """A compound task (no command, only dependsOn) that starts every project task side by side when the window opens.
+
+    Issue #29: with one `runOn: folderOpen` task per project in the workspace file, VS Code started only one of them
+    (all workspace-file tasks were attached to the first folder, and only the last survived). One automatic task
+    that depends on the others avoids that. The project tasks are background tasks without a background matcher, so
+    VS Code cannot tell when they are "done"; that does not matter here, nothing runs after them."""
+    return {"label": OPEN_ALL, "dependsOn": labels, "dependsOrder": "parallel", "problemMatcher": [],
             "runOptions": {"runOn": "folderOpen", "instanceLimit": 1}}
 
 
-def workspace_doc(root: Path, items: list[tuple[str, str]]) -> dict:
-    """A multi-root workspace: the folders, one automatic `claude` task per folder (new session, or `claude -c` to
-    continue the last one there), one `claude: <name>` terminal profile per folder, terminals in the editor area."""
-    folders, tasks, profiles, plat = [], [], {}, None
+# The settings key the VS Code extension reads (issue #28, ADR-0017). It acts on it only in our own launch-*.code-workspace
+# files and checks every entry again (name rule, cwd = a folder of the window with that name, args exactly [-c] -n name).
+LAUNCH_KEY = "moniToken.launch"
+
+
+def _launch_block(terms: list[dict]) -> dict:
+    return {"version": 1, "terminals": terms}
+
+
+def workspace_doc(root: Path, items: list[tuple[str, str]], ext: bool | None = None) -> dict:
+    """A multi-root workspace: the folders, one `claude` task per folder (new session, or `claude -c` to continue the
+    last one there), both with `-n <name>`, and one automatic compound task that starts them all; one terminal profile
+    per folder named after it, terminals in the editor area. Task label and profile name are the folder name, so the
+    tab reads as the project (issue #29).
+
+    Always also `settings["moniToken.launch"]`: the terminals the launcher's VS Code extension starts (issue #28). When
+    that extension is installed (`ext`, default: vscodeext.installed()), the compound task is left out so nothing
+    starts twice; the project tasks and profiles stay as the manual fallback."""
+    if ext is None:
+        ext = vscodeext.installed()
+    folders, tasks, profiles, terms, plat = [], [], {}, [], None
     for name, mode in items:
         path = _posix(project_path(root, name))
         folders.append({"name": name, "path": path})
         tasks.append(_task(name, path, mode))
-        plat, prof = _profile(path, mode)
-        profiles[f"claude: {name}"] = prof
-    settings = {"terminal.integrated.defaultLocation": "editor"}
+        plat, prof = _profile(path, name, mode)
+        profiles[name] = prof
+        terms.append({"name": name, "cwd": path, "args": _claude_args(name, mode)})
+    if tasks and not ext:
+        tasks.append(_open_all([tk["label"] for tk in tasks]))
+    settings = {"terminal.integrated.defaultLocation": "editor", LAUNCH_KEY: _launch_block(terms)}
     if profiles:
         settings[f"terminal.integrated.profiles.{plat}"] = profiles
     return {"folders": folders, "settings": settings, "tasks": {"version": "2.0.0", "tasks": tasks}}
+
+
+# --- the live-session guard (issue #29) ---------------------------------------------------------------------------------
+
+def _log_dir(projects: Path, folder: Path) -> Path | None:
+    """Claude Code's log folder for sessions started in `folder` (its cwd encoded the way agentmap does), or None."""
+    d = projects / _encode_dir(str(folder))
+    if d.is_dir():
+        return d
+    if WIN:   # drive-letter / name case may differ from what Claude Code wrote
+        want = d.name.casefold()
+        try:
+            return next((Path(e.path) for e in os.scandir(projects) if e.name.casefold() == want and e.is_dir()), None)
+        except OSError:
+            return None
+    return None
+
+
+def session_live(projects: Path, folder: Path, now_ms: int) -> bool:
+    """True when a main session in exactly `folder` wrote to its log less than agentmap.RUNNING_MS ago - the same
+    "running" the agent map shows. Only the top-level *.jsonl files' mtimes are read (main sessions; subagent logs
+    sit in subfolders), never their content."""
+    d = _log_dir(projects, folder)
+    if d is None:
+        return False
+    try:
+        last = max((e.stat().st_mtime for e in os.scandir(d) if e.name.endswith(".jsonl") and e.is_file()),
+                   default=None)
+    except OSError:
+        return False
+    return last is not None and now_ms - last * 1000 < RUNNING_MS
+
+
+def guard_live(root: Path, items: list[tuple[str, str]], now_ms: int,
+               projects: Path | None = None) -> tuple[list[tuple[str, str]], list[str]]:
+    """`claude -c` would join a session that is still running elsewhere (two processes on one session, issue #29):
+    each "continue" project whose last session is live is written as "new" instead. Returns the items to write and
+    the names switched. The stored launch keeps the owner's choice; the check runs again at every re-open / add."""
+    projects = projects or config.claude_projects_dir()
+    out, switched = [], []
+    for name, mode in items:
+        if mode == "continue" and session_live(projects, project_path(root, name), now_ms):
+            out.append((name, "new"))
+            switched.append(name)
+        else:
+            out.append((name, mode))
+    return out, switched
 
 
 def workspace_path(name: str) -> Path:
@@ -397,14 +503,18 @@ def _root(root_s: str) -> Path:
     return check_root(root_s)
 
 
-def launch(con, root_s: str, raw_items, label=None, now_ms: int | None = None, code=None, run=None) -> dict:
-    """New launch: write a workspace for the chosen projects, open it, remember it."""
+def launch(con, root_s: str, raw_items, label=None, now_ms: int | None = None, code=None, run=None,
+           projects: Path | None = None) -> dict:
+    """New launch: write a workspace for the chosen projects, open it, remember it. `switched`: the "continue"
+    projects opened as new sessions because their last session is live (guard_live)."""
     now_ms = now_ms or int(time.time() * 1000)
     root = _root(root_s)
     items = parse_items(raw_items)
     if label is not None and not label_ok(label):
         raise LaunchError("fields")
-    doc = workspace_doc(root, items)   # runs the guard on every project
+    eff, switched = guard_live(root, items, now_ms, projects)   # runs the path guard on every project
+    ext = vscodeext.installed()
+    doc = workspace_doc(root, eff, ext)
     name = new_workspace_name(now_ms)
     ws = write_workspace(name, doc)
     argv = open_workspace(ws, code, run)
@@ -412,7 +522,7 @@ def launch(con, root_s: str, raw_items, label=None, now_ms: int | None = None, c
                       "VALUES (?, ?, ?, ?, ?, ?, ?)", (name, (label or "").strip() or ", ".join(n for n, _ in items),
                                                        _posix(root), _items_json(items), str(ws), now_ms, now_ms))
     con.commit()
-    return dict(id=cur.lastrowid, workspace=str(ws), argv=argv)
+    return dict(id=cur.lastrowid, workspace=str(ws), argv=argv, switched=switched, ext=ext)
 
 
 def _same_root(entry: dict, root: Path) -> None:
@@ -420,27 +530,39 @@ def _same_root(entry: dict, root: Path) -> None:
         raise LaunchError("root_changed")
 
 
-def reopen(con, root_s: str, launch_id, now_ms: int | None = None, code=None, run=None) -> dict:
-    """Re-create the entry's workspace file from the stored list (re-checked against today's root) and open it."""
+def reopen(con, root_s: str, launch_id, now_ms: int | None = None, code=None, run=None,
+           projects: Path | None = None) -> dict:
+    """Re-create the entry's workspace file from the stored list (re-checked against today's root and against live
+    sessions) and open it. When the window is still open, VS Code only focuses it and nothing starts again."""
     now_ms = now_ms or int(time.time() * 1000)
     e = get(con, launch_id)
     root = _root(root_s)
     _same_root(e, root)
     items = [(p["name"], p["mode"]) for p in e["projects"]]
-    ws = write_workspace(e["name"], workspace_doc(root, items))
+    eff, switched = guard_live(root, items, now_ms, projects)
+    ext = vscodeext.installed()
+    ws = write_workspace(e["name"], workspace_doc(root, eff, ext))
     argv = open_workspace(ws, code, run)
     con.execute("UPDATE launches SET last_ms = ? WHERE id = ?", (now_ms, launch_id))
     con.commit()
-    return dict(id=launch_id, workspace=str(ws), argv=argv)
+    return dict(id=launch_id, workspace=str(ws), argv=argv, switched=switched, ext=ext)
 
 
-def add(con, root_s: str, launch_id, raw_items, now_ms: int | None = None, code=None, run=None) -> dict:
+def add(con, root_s: str, launch_id, raw_items, now_ms: int | None = None, code=None, run=None,
+        projects: Path | None = None) -> dict:
     """Add projects to a launch whose window may be open: rewrite its workspace file (an open window reloads its
     folders from it), then run the CLI on it (focuses that window, or opens it when it was closed).
 
     VS Code runs `folderOpen` tasks once per window, when it opens (verified in VS Code 1.150's RunAutomaticTasks),
-    so an added folder's `claude` task does not start by itself in a window that is already open: the page tells the
-    owner to run the `claude: <name>` task or terminal profile there, one click."""
+    so neither the compound task nor an added folder's `claude` task starts by itself in a window that is already
+    open: without the extension the page tells the owner to run the `<name>` task or terminal profile there, one
+    click. With the extension (issue #28) the rewritten `moniToken.launch` block is a configuration change in that
+    window and the extension starts the added entries only. When the window was closed, the CLI opens it and the
+    compound task (or the extension) starts every project.
+
+    The live-session guard runs on every project written (a closed window re-opened would start them all), but only
+    the added ones are reported: in an open window the earlier projects' own sessions are the live ones, and their
+    tasks do not run again."""
     now_ms = now_ms or int(time.time() * 1000)
     e = get(con, launch_id)
     root = _root(root_s)
@@ -453,9 +575,13 @@ def add(con, root_s: str, launch_id, raw_items, now_ms: int | None = None, code=
     items = have + new
     if len(items) > MAX_PROJECTS:
         raise LaunchError("too_many")
-    ws = write_workspace(e["name"], workspace_doc(root, items))
+    eff, switched = guard_live(root, items, now_ms, projects)
+    ext = vscodeext.installed()
+    ws = write_workspace(e["name"], workspace_doc(root, eff, ext))
     con.execute("UPDATE launches SET projects_json = ?, last_ms = ? WHERE id = ?", (_items_json(items), now_ms,
                                                                                   launch_id))
     con.commit()
     argv = open_workspace(ws, code, run)
-    return dict(id=launch_id, workspace=str(ws), added=[n for n, _ in new], argv=argv)
+    added = {n.casefold() for n, _ in new}
+    return dict(id=launch_id, workspace=str(ws), added=[n for n, _ in new], argv=argv,
+                switched=[n for n in switched if n.casefold() in added], ext=ext)

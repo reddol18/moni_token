@@ -701,8 +701,15 @@ moni-token open prompts
   프로젝트이고, 최근 활동 순(마지막 호출, 최근 7일 토큰 — moni_token이 이미 가진 데이터)으로 보입니다. 로컬 폴더만:
   네트워크(UNC) 경로, 심볼릭 링크·정션, 루트 밖 경로는 받지 않습니다.
 - **쓰는 것**: `~/.moni_token/workspaces/launch-<시각>.code-workspace`. 폴더 목록, 프로젝트마다 작업(task) 하나
-  (`claude` 또는 `claude -c`, `cwd` = 그 폴더, `runOptions.runOn: "folderOpen"`, 전용 터미널), 직접 여는 용도의 터미널
-  프로필 `claude: <이름>`, `terminal.integrated.defaultLocation: "editor"`.
+  (`claude -n <이름>` 또는 `claude -c -n <이름>`, `cwd` = 그 폴더, 전용 터미널), 이들 모두에 의존하는 복합 작업
+  `moni_token: open all` 하나(`dependsOrder: "parallel"`, `runOptions.runOn: "folderOpen"`을 가진 유일한 작업), 직접
+  여는 용도의 터미널 프로필, `terminal.integrated.defaultLocation: "editor"`. (프로젝트마다 `folderOpen` 작업을 두면 실제
+  창에서 터미널이 하나만 떴습니다, https://github.com/reddol18/moni_token/issues/29.) 작업과 프로필 이름은 프로젝트 폴더 이름이고, `-n`이 Claude 세션에도 같은
+  이름을 붙여(입력창, `/resume` 목록, 터미널 제목) 탭마다 어느 프로젝트인지 보입니다.
+- **실행 중인 세션 보호**: 이어서로 고른 프로젝트의 마지막 세션이 아직 실행 중이면 — 그 폴더의 Claude Code 로그 폴더
+  바로 아래 `*.jsonl`이 최근 2분 안에 쓰였으면(에이전트 지도의 "실행 중"과 같은 기준, 파일 시각만 읽음) — 새 세션으로
+  엽니다. `claude` 프로세스 두 개가 한 세션을 쓰지 않게 하려는 것이고, 바꾼 프로젝트는 페이지에 알려 줍니다. 저장된
+  실행에는 고른 그대로 남고, 다시 열기·추가 때마다 다시 확인합니다. 2분 넘게 조용히 열려 있는 세션은 알아채지 못합니다.
 - **실행하는 것**: 그 파일을 여는 VS Code CLI 하나뿐. Windows의 `code`는 배치 파일 `bin\code.cmd`라서 실행하지 않습니다
   (`.cmd`는 항상 `cmd.exe`를 거침). 대신 `code.cmd`가 실행하는 짝 그대로 `Code.exe <cli.js> <작업 영역 파일>`을
   `ELECTRON_RUN_AS_NODE=1`로, 인자 목록으로, 셸 없이 실행합니다. PATH 또는 기본 설치 폴더에서 찾습니다.
@@ -712,9 +719,32 @@ moni-token open prompts
 - **최근 실행**: `usage.db`에 남습니다. 열기(작업 영역을 다시 만들고 터미널을 다시 띄움), 이름 바꾸기, 삭제(항목만, 작업
   영역 파일은 남음), **체크한 것 추가**: 위에서 체크한 프로젝트를 그 실행에 더합니다. 폴더는 열려 있는 창의 탐색기에
   바로 들어가지만(VS Code가 작업 영역 파일을 다시 읽음), VS Code는 `folderOpen` 작업을 창이 열릴 때만 실행하므로
-  이미 열린 창에서는 한 번 클릭으로 직접 시작하세요: `Ctrl+Shift+P` → `Tasks: Run Task` → `claude: <이름>`, 또는 터미널
-  `+` 메뉴 → `claude: <이름>`. 닫혀 있던 창이면 모든 터미널과 함께 열립니다.
+  이미 열린 창에서는 한 번 클릭으로 직접 시작하세요: `Ctrl+Shift+P` → `Tasks: Run Task` → `<이름>`, 또는 터미널
+  `+` 메뉴 → `<이름>`. 닫혀 있던 창이면 모든 터미널과 함께 열립니다. 아직 열려 있는 창을 다시 열기하면 그 창으로
+  이동만 하고 아무것도 다시 시작하지 않습니다.
 - VS Code가 재시작 후 창을 복원할 때도 작업이 실행됩니다. `claude -c`면 하던 곳에서 이어집니다.
+- **선택: VS Code 확장** (이슈 https://github.com/reddol18/moni_token/issues/28,
+  [ADR-0017](docs/adr/0017-launcher-extension.md)): VS Code는 작업 영역 파일의 자동 작업을 하나만 제대로 돌리고, 이미
+  열린 창에서는 하나도 돌리지 않습니다. 작은 로컬 확장 `moni-token.launcher`(`src/moni_token/vscode_ext/`의 순수
+  JavaScript, 의존성·빌드 없음)가 대신 VS Code API로 터미널을 띄웁니다.
+  - 런처는 작업 영역 파일 settings에 항상 `"moniToken.launch": {"version": 1, "terminals": [{"name", "cwd", "args"}]}`를
+    씁니다. 확장은 창의 작업 영역 파일이 `~/.moni_token/workspaces/launch-*.code-workspace`일 때만 이 값을 읽고(작업 영역
+    파일 자체의 값만, 사용자·폴더 설정은 안 읽음), 항목마다 다시 검사한 뒤(폴더 이름 규칙, `cwd` = 이 창의 같은 이름
+    폴더, args는 정확히 `-n <이름>` 또는 `-c -n <이름>`) 편집기 영역에 폴더 이름의 터미널을 하나씩 만듭니다. PATH의
+    `claude.exe`를 인자 목록으로 직접 실행합니다(셸 없음). npm 설치(`claude.cmd`)면 대체 프로필처럼
+    `powershell.exe -NoExit`로 띄웁니다. 같은 이름의 터미널이 이미 있으면 건너뜁니다.
+  - 열린 창에 프로젝트를 추가하면 작업 영역 파일이 다시 쓰이고, 확장은 추가된 프로젝트만 띄웁니다.
+  - 확장이 설치돼 있으면 런처는 `moni_token: open all` 작업을 빼서 두 번 뜨지 않게 합니다. 프로젝트별 작업·프로필은
+    수동 대체 수단으로 남습니다. `/launch` 페이지에 설치 여부가 나옵니다.
+  - 설치·갱신·제거(로컬 복사, 내려받기 없음) 후 VS Code를 다시 시작하세요.
+
+```powershell
+moni-token setup vscode-ext            # ~/.vscode/extensions/moni-token.launcher-<버전>/ 으로 복사
+moni-token setup vscode-ext --remove
+```
+
+  파일 두 개를 복사하고 `~/.vscode/extensions/extensions.json`에 자기 항목만 더합니다(VS Code는 이 목록에서 사용자
+  확장을 읽음; 먼저 `extensions.json.moni_token.bak` 백업). 링크는 따라가지 않고 자기 폴더만 바꿉니다.
 
 ```powershell
 moni-token open launch

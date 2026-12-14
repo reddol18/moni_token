@@ -1,0 +1,34 @@
+{
+  "name": "launcher",
+  "displayName": "moni_token launcher",
+  "description": "Starts one claude terminal per project in VS Code windows opened by the moni_token launcher page. Local only: no network, no telemetry, no other command.",
+  "version": "0.1.0",
+  "publisher": "moni-token",
+  "license": "MIT",
+  "private": true,
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "configuration": {
+      "title": "moni_token launcher",
+      "properties": {
+        "moniToken.launch": {
+          "type": "object",
+          "scope": "window",
+          "markdownDescription": "Written by moni_token into its own launcher workspace files (`~/.moni_token/workspaces/launch-*.code-workspace`). Read only from that workspace file; ignored everywhere else."
+        }
+      }
+    }
+  }
+}

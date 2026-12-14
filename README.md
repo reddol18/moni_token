@@ -731,8 +731,17 @@ terminal per project, each either a new session or `claude -c` (continue the las
   subfolders are the projects, most recently active first (last call and tokens in the last 7 days, from moni_token's
   own data). Local folders only: no network (UNC) path, no symlink or junction, nothing outside the root.
 - **What it writes**: `~/.moni_token/workspaces/launch-<time>.code-workspace` with the folders, one task per project
-  (`claude` or `claude -c`, `cwd` = the folder, `runOptions.runOn: "folderOpen"`, its own terminal), one terminal profile
-  `claude: <name>` per project as a manual fallback, and `terminal.integrated.defaultLocation: "editor"`.
+  (`claude -n <name>` or `claude -c -n <name>`, `cwd` = the folder, its own terminal), one compound task
+  `moni_token: open all` that depends on all of them (`dependsOrder: "parallel"`) and is the only task with
+  `runOptions.runOn: "folderOpen"`, one terminal profile per project as a manual fallback, and
+  `terminal.integrated.defaultLocation: "editor"`. (One `folderOpen` task per project started only one terminal in a
+  real window, https://github.com/reddol18/moni_token/issues/29.) Task and profile are named after the project folder, and `-n` gives the Claude session the
+  same name (prompt box, `/resume` list, terminal title), so each tab reads as its project.
+- **Live-session guard**: a project set to continue whose last session is still running — a top-level `*.jsonl` in
+  its Claude Code log folder written in the last 2 minutes, the same "running" window the agent map uses; only file
+  times are read — is opened as a new session instead, so two `claude` processes never share one session. The page
+  says which projects were switched. The saved launch keeps your choice; re-open and add check again. An open session
+  that has been quiet for longer than 2 minutes is not detected.
 - **What it runs**: only the VS Code CLI on that file. On Windows `code` is `bin\code.cmd`, a batch file; moni_token never
   runs it (a `.cmd` always goes through `cmd.exe`). It runs the pair `code.cmd` runs: `Code.exe <cli.js> <workspace file>`
   with `ELECTRON_RUN_AS_NODE=1`, as an argument list, no shell, found on PATH or in the default install folders.
@@ -743,9 +752,33 @@ terminal per project, each either a new session or `claude -c` (continue the las
   delete (the entry only; the workspace file stays), and **add checked**: adds the projects checked above to that
   launch. The folder joins the open window's Explorer at once (VS Code reloads the workspace file), but VS Code starts
   `folderOpen` tasks only when a window opens, so in a window that is already open start it yourself with one click:
-  `Ctrl+Shift+P` → `Tasks: Run Task` → `claude: <name>`, or the terminal `+` menu → `claude: <name>`. A window that was
-  closed opens with every terminal.
+  `Ctrl+Shift+P` → `Tasks: Run Task` → `<name>`, or the terminal `+` menu → `<name>`. A window that was
+  closed opens with every terminal. Re-open on a window that is still open only focuses it; nothing starts again.
 - VS Code also runs the tasks when it restores the window after a restart; `claude -c` then continues where you were.
+- **Optional VS Code extension** (issue https://github.com/reddol18/moni_token/issues/28,
+  [ADR-0017](docs/adr/0017-launcher-extension.md)): VS Code runs only one automatic task per workspace file well, and
+  none in a window that is already open. The small local extension `moni-token.launcher` (plain JavaScript in
+  `src/moni_token/vscode_ext/`, no dependencies, no build) starts the terminals through the VS Code API instead:
+  - The launcher always writes `"moniToken.launch": {"version": 1, "terminals": [{"name", "cwd", "args"}]}` into the
+    workspace file's settings. The extension reads it only when the window's workspace file is
+    `~/.moni_token/workspaces/launch-*.code-workspace` (only the workspace file's own value, never user or folder
+    settings), checks every entry again (folder-name rule, `cwd` = a folder of this window with that name, args exactly
+    `-n <name>` or `-c -n <name>`), and creates one terminal per entry in the editor area, named after the folder:
+    `claude.exe` from PATH with the args as a list (no shell). An npm install (`claude.cmd`) is started through
+    `powershell.exe -NoExit` like the fallback profile. A name that already has a terminal is skipped.
+  - Adding projects to an open window rewrites the workspace file; the extension starts the added projects only.
+  - When it is installed, the launcher leaves out the `moni_token: open all` task (so nothing starts twice); the
+    per-project tasks and profiles stay as the manual fallback. The `/launch` page says whether it is installed.
+  - Install / update / remove (a local copy, nothing downloaded), then restart VS Code:
+
+```powershell
+moni-token setup vscode-ext            # copies it to ~/.vscode/extensions/moni-token.launcher-<version>/
+moni-token setup vscode-ext --remove
+```
+
+  It copies two files and adds only its own entry to `~/.vscode/extensions/extensions.json` (VS Code loads user
+  extensions from that list; a backup `extensions.json.moni_token.bak` is written first). It never follows a link and
+  replaces only its own folder.
 
 ```powershell
 moni-token open launch

@@ -20,15 +20,38 @@
   terminal per project (new session or `claude -c`).
   - Root folder `[launcher] root` in config.toml, edited on the page; projects = its immediate subfolders, most recently
     active first (from usage.db).
-  - Writes `~/.moni_token/workspaces/*.code-workspace` (folders, `folderOpen` task per project, `claude: <name>`
-    terminal profile, terminals in the editor area) and runs only the VS Code CLI on it: `Code.exe <cli.js> <file>`,
+  - Writes `~/.moni_token/workspaces/*.code-workspace` (folders, `folderOpen` task per project, a fallback terminal
+    profile, terminals in the editor area) and runs only the VS Code CLI on it: `Code.exe <cli.js> <file>`,
     argument list, no shell, never `code.cmd`.
+  - Tabs and sessions named after the project folder (issue https://github.com/reddol18/moni_token/issues/29, ADR-0016
+    addendum): task label and terminal profile are `<name>` (was `claude: <name>`), and claude runs as
+    `claude -n <name>` / `claude -c -n <name>`, so the prompt box, `/resume` list and terminal title show the project.
+    The name goes strongly quoted and only after `name_ok` (no quotes, no leading `-`).
+  - One automatic task (same issue): a real window with three projects started only one terminal (one `folderOpen`
+    task per project). Now the project tasks have no `runOn`, and a single compound task `moni_token: open all`
+    (`dependsOn` every project task, `dependsOrder: "parallel"`, no command) is the only `folderOpen` task.
+  - Live-session guard (same issue): a "continue" project whose last session is still running (a top-level `*.jsonl`
+    in its log folder written within the agent map's 2-minute `RUNNING_MS`; file times only) is opened as a new
+    session, so `claude -c` never joins a session another process holds. The /launch response carries `switched`
+    and the page names those projects; the saved launch keeps the owner's choice and re-open/add check again.
   - Path guard: only real immediate subfolders of a local root (no `..`, other absolute paths, UNC, symlinks or
     junctions). Token-protected POSTs with Host/Origin checks, strict field lists.
   - Recent launches in usage.db (`launches`, kept across schema rebuilds): open, rename, delete, add projects to a
     launch's window (the folder joins at once; its terminal is one click there, since VS Code runs `folderOpen` tasks
     only when a window opens).
   - `moni-token open launch`.
+  - Optional local VS Code extension `moni-token.launcher` (issue https://github.com/reddol18/moni_token/issues/28,
+    [ADR-0017](docs/adr/0017-launcher-extension.md)): a real run showed VS Code running only the last of several
+    workspace-file tasks (also with the compound task), so the terminals now come from the VS Code API. The launcher
+    always writes a `moniToken.launch` settings block (`version`, `terminals: [{name, cwd, args}]`); the extension
+    (plain `extension.js` + `package.json` in `src/moni_token/vscode_ext/`, no dependencies) acts only in
+    `~/.moni_token/workspaces/launch-*.code-workspace` windows, reads only the workspace file's value, re-checks every
+    entry, and creates editor-area terminals named after the folder: `claude.exe` from PATH with an argument list (npm
+    `claude.cmd`: `powershell.exe -NoExit`), `isTransient`, skipping names that already have a terminal. Projects
+    added to an open window start by themselves (configuration change). With the extension installed the launcher
+    leaves out the `moni_token: open all` task; the page shows whether it is installed.
+    `moni-token setup vscode-ext [--remove]` copies it to `~/.vscode/extensions/moni-token.launcher-<version>/` and
+    adds/removes only its own `extensions.json` entry (backup first; VS Code 1.150 loads user extensions from that list).
 - Map server: a refused POST's body is read before the 403, so Windows no longer resets the connection (the
   occasional `ConnectionAbortedError` in the server tests).
 - **Prompt log** (issue https://github.com/reddol18/moni_token/issues/23, [ADR-0015](docs/adr/0015-prompt-log.md)),

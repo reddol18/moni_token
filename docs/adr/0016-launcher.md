@@ -119,3 +119,65 @@
   없고, 다른 모듈은 `cli.js`·`ELECTRON_RUN_AS_NODE`를 언급하지 않음을 테스트로 고정.
 - `claude` 세션은 VS Code가 띄우므로 사용자 구독을 쓴다. moni_token 자신은 토큰을 쓰지 않는다.
 - VS Code가 재시작 후 창을 복원하면 작업이 다시 실행된다(`claude -c`면 이어짐, 새 세션이면 새로 시작) — README에 적음.
+
+## 보충 (2026-12-14, 이슈 https://github.com/reddol18/moni_token/issues/29): 탭·세션 이름 = 폴더 이름
+
+- 위 2의 작업 label과 터미널 프로필 이름을 `claude: <이름>`에서 `<이름>`(프로젝트 폴더 이름)으로 바꾼다. 페이지의
+  "열린 창에 추가" 안내(6)도 `<이름>`을 고르라고 쓴다.
+- `claude`에 `-n <이름>`을 붙인다(`claude --help` 2.1.346: "Set a display name for this session (shown in the prompt
+  box, /resume picker, and terminal title)"). 작업 args: 새로 열기 `["-n", {"value": <이름>, "quoting": "strong"}]`,
+  이어서 열기 `["-c", "-n", {"value": <이름>, "quoting": "strong"}]`.
+  - 작업이 `type: shell`이라 VS Code가 command·args를 한 줄로 이어 셸에 넘긴다. 그래서 이름은 VS Code의 strong
+    인용(PowerShell·sh는 작은따옴표, cmd는 큰따옴표)으로 넘기고, 이름 자체는 3의 `name_ok`(문자·숫자·`_ . -`·공백,
+    첫 글자는 `-` 불가)를 통과한 것만 쓴다 — 따옴표·`$`·`` ` ``·`;`가 없고 옵션으로 읽힐 수도 없다.
+  - 수동 프로필의 명령줄은 `Set-Location -LiteralPath '<폴더>'; claude[ -c] -n '<이름>'`(sh는
+    `cd '<폴더>' && exec claude[ -c] -n '<이름>'`). `_profile`이 `name_ok`를 다시 확인한다.
+- 이름이 VS Code 기본 프로필 이름(예: `PowerShell`)과 같은 폴더면 그 작업 영역 안에서는 기본 프로필을 덮는다 — 작업
+  영역 범위에서만이고 해롭지 않아 그대로 둔다.
+- `-n`이 세션 JSONL에 남기는 것: 미실측. 남긴다면 `custom-title` 레코드일 가능성이 크고, 그러면 프롬프트 기록(ADR-0015)은
+  그 값을 `custom_title`로 한 번 저장하며(같은 값 반복은 한 번만), 세션 제목 표시는 `custom_title`이 `ai_title`보다 우선이라
+  폴더 이름이 된다(`ai_title`은 제목 기록에 남음). 실제 런처 실행 후 레코드 종류를 개수로만 확인한다.
+
+### 실측 후 수정 (2026-12-14, 같은 이슈): 자동 작업 하나 + 실행 중인 세션 보호
+
+맥락(사용자 실측, `launch-20261214-152408.code-workspace`, content-agent·fund_agent·moni_token 모두 이어서):
+1. 터미널이 하나만 떴다(moni_token 작업, 탭 제목 `moni_token (content-agent)`, 프로세스 `claude.exe -c -n moni_token`
+   하나). 작업 영역 파일의 `tasks`는 첫 폴더(content-agent) 범위에 붙고, 같은 범위의 `runOn: folderOpen` 작업이 여럿이면
+   마지막 하나만 남는 것으로 보인다(VS Code 내부 동작은 미확인, 관찰 결과로 판단).
+2. moni_token의 `-c`가 다른 VS Code 창에서 이미 돌고 있던 세션(예전 `claude --continue`)을 이어, 한 세션에 프로세스 둘.
+
+결정:
+- **자동 작업은 하나만.** 프로젝트 작업에서 `runOptions.runOn`을 빼고(`instanceLimit: 1`, `presentation.panel:
+  "dedicated"` 등은 유지), 맨 끝에 복합 작업 `{"label": "moni_token: open all", "dependsOn": [<프로젝트 label들>],
+  "dependsOrder": "parallel", "problemMatcher": [], "runOptions": {"runOn": "folderOpen", "instanceLimit": 1}}`를 둔다.
+  명령 없이 `dependsOn`만 있는 작업은 VS Code 문서 "Compound tasks"(https://code.visualstudio.com/docs/editor/tasks)의
+  형식이다 — 이번 작업에서는 웹을 열지 않았고 알려진 스키마에 기댔다. label의 `:`은 `name_ok`가 받지 않는 글자라
+  프로젝트 label과 겹칠 수 없다.
+  - 프로젝트 작업은 `isBackground: true`인데 배경 패턴이 있는 problemMatcher가 없어 VS Code가 "끝남"을 알 수 없다.
+    병렬이고 뒤에 오는 작업이 없으니 상관없다(복합 작업이 끝나지 않은 것으로 보일 수는 있음). 실제 창에서 확인할 것.
+  - 탭 제목 뒤의 `(content-agent)`(작업 범위 = 첫 폴더)는 작업 영역 파일에 작업을 두는 한 남는다. 각 프로젝트의
+    `.vscode/tasks.json`에 쓰면 없어지지만 프로젝트 폴더에 파일을 쓰게 되므로 하지 않는다.
+  - 열린 창에 추가(6)·다시 열기: `folderOpen`은 창이 열릴 때 한 번만 돌므로(VS Code 1.150 RunAutomaticTasks), 이미 열린
+    창에서는 복합 작업도 추가된 작업도 저절로 돌지 않는다 — 기존 안내(작업·프로필 `<이름>` 한 번 클릭)가 그대로 맞다.
+    닫혀 있던 창이면 CLI가 창을 열고 복합 작업이 모두 띄운다. 다시 열기로 열린 창을 부르면 초점만 옮기고 아무것도
+    다시 시작하지 않는다.
+- **실행 중인 세션은 잇지 않는다.** 이어서로 요청된 프로젝트의 마지막 세션이 실행 중이면 그 프로젝트를 새 세션으로 쓴다
+  (작업 args와 수동 프로필 모두). "실행 중"은 새로 정의하지 않고 에이전트 지도의 `agentmap.RUNNING_MS`(2분, 지도에서
+  에이전트를 `running`으로 보이는 기준)를 그대로 쓴다. 대상은 `~/.claude/projects/<cwd 인코딩>/` 바로 아래 `*.jsonl`
+  (메인 세션; 서브에이전트 로그는 하위 폴더)이고 인코딩도 `agentmap._encode_dir`을 쓴다. 읽는 것은 파일 시각(mtime)뿐,
+  내용은 읽지 않는다. Windows에서는 폴더 이름 대소문자 차이를 casefold로 맞춘다.
+  - usage.db의 호출 시각 대신 mtime을 쓰는 이유: 수집기는 주기적으로 돌아 늦을 수 있고, mtime은 사람이 입력만 해도 바로
+    바뀐다.
+  - 저장된 실행(`launches.projects_json`)에는 사용자가 고른 모드를 그대로 두고, 다시 열기·추가 때마다 다시 판정한다.
+  - 응답에 `switched`(바꾼 프로젝트 이름 목록)를 넣고 페이지가 `p.ln.switched` 문구로 알린다. 추가에서는 판정은 모든
+    프로젝트에 하되(닫힌 창이면 모두 다시 뜨므로) 알림은 새로 더한 프로젝트만 — 열린 창이면 기존 프로젝트의 세션은 그
+    창 자신의 것이고 다시 돌지 않는다.
+  - 한계: 2분 넘게 입력 없이 열려 있는 세션은 알아채지 못한다. 프로세스 목록을 보는 방법은 moni_token에 없던 새
+    정의이고 명령줄 문자열을 다루게 되므로 이번에는 하지 않았다.
+
+후속(이슈 https://github.com/reddol18/moni_token/issues/28): 복합 작업으로도 실제 창에서 마지막 작업 하나만 떴다. 터미널은
+로컬 VS Code 확장이 VS Code API로 띄우고, 확장이 설치돼 있으면 복합 작업을 뺀다 —
+[ADR-0017](0017-launcher-extension.md).
+
+결과: 테스트 — 자동 작업이 정확히 하나이고 모든 프로젝트에 병렬 의존, 실행 중 판정(창 안/밖, 서브에이전트 로그·다른
+파일 무시), launch/reopen/add의 전환과 보고, 서버 응답의 `switched`.

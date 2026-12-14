@@ -9,6 +9,7 @@ from datetime import datetime
 from html import escape
 
 from . import launcher as ln
+from . import vscodeext
 from .i18n import t
 from .ui import head, shell_html
 
@@ -39,7 +40,8 @@ def _tk(n) -> str:
 
 def build(root_s: str, con, now_ms: int, code=None) -> dict:
     """Everything the page shows. `code` (tests) replaces the VS Code CLI lookup."""
-    d = dict(root=root_s, root_err=None, projects=[], history=[], code=code if code is not None else ln.find_code())
+    d = dict(root=root_s, root_err=None, projects=[], history=[], code=code if code is not None else ln.find_code(),
+             ext=vscodeext.status())
     if root_s:
         try:
             root = ln.check_root(root_s)
@@ -108,8 +110,17 @@ def _help(d: dict, lang: str) -> str:
     e = lambda k, **kw: escape(t(k, lang, **kw))
     code = (f'<p class="k ok">{e("p.ln.code_ok", path=d["code"][0])}</p>' if d["code"] else
             f'<p class="bad">{e("p.ln.err.code_missing")}</p>')
-    return (f'<div class="card"><h2>{e("p.ln.h_help")}</h2>{code}<ol class="help">'
-            f'<li>{e("p.ln.help_trust")}</li><li>{e("p.ln.help_auto")}</li><li>{e("p.ln.help_add")}</li>'
+    x = d.get("ext") or {}
+    if x.get("installed"):
+        ext = f'<p class="k ok" id="ext">{e("p.ln.ext_ok", id=x["id"], version=x["version"] or "")}</p>'
+    elif x.get("folder"):
+        ext = f'<p class="bad" id="ext">{e("p.ln.ext_unregistered", path=x["folder"])}</p>'
+    else:
+        ext = f'<p class="k" id="ext">{e("p.ln.ext_missing")}</p>'
+    on = bool(x.get("installed"))
+    return (f'<div class="card"><h2>{e("p.ln.h_help")}</h2>{code}{ext}<ol class="help">'
+            f'<li>{e("p.ln.help_trust")}</li><li>{e("p.ln.help_ext" if on else "p.ln.help_auto")}</li>'
+            f'<li>{e("p.ln.help_add_ext" if on else "p.ln.help_add")}</li>'
             f'<li>{e("p.ln.help_reopen")}</li></ol></div>')
 
 
@@ -120,8 +131,9 @@ async function post(path,body){
  const d=await r.json().catch(()=>({}));if(!r.ok){msg(T('p.ln.err.'+(d.error||'x'))+(d.error?'':' ('+r.status+')'),false);return null}return d}
 function picked(){return [...document.querySelectorAll('tr[data-name]')].filter(tr=>tr.querySelector('.pick').checked)
  .map(tr=>({name:tr.dataset.name,mode:tr.querySelector('.mode').value}))}
-const after=d=>{const h=d.added&&d.added.length?' '+T('p.ln.added_hint',{names:d.added.map(n=>'claude: '+n).join(', ')}):'';
- msg(T('p.ln.opened')+h,true);setTimeout(()=>location.reload(),h?8000:1500)};
+const after=d=>{const h=(d.added&&d.added.length?' '+T(d.ext?'p.ln.added_ext':'p.ln.added_hint',{names:d.added.join(', ')}):'')
+ +(d.switched&&d.switched.length?' '+T('p.ln.switched',{names:d.switched.join(', ')}):'');
+ msg(T('p.ln.opened')+h,true);setTimeout(()=>location.reload(),h?12000:1500)};
 $('#saveroot')&&($('#saveroot').onclick=async()=>{const d=await post('/api/launch/root',{root:$('#root').value});if(d){msg(T('p.ln.root_saved'),true);setTimeout(()=>location.reload(),600)}});
 $('#go')&&($('#go').onclick=async()=>{const p=picked();if(!p.length){msg(T('p.ln.pick_some'),false);return}
  const b={projects:p};if($('#label').value.trim())b.label=$('#label').value.trim();msg(T('p.ln.opening'),true);

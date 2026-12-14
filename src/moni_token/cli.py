@@ -154,12 +154,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=4990)
     p.add_argument("--no-browser", action="store_true", help="print the URL only")
     p = sub.add_parser("setup", help="plugin setup (ADR-0009): status line in ~/.claude/settings.json, or the "
-                                     "scheduled tasks, run from a stable copy in ~/.moni_token/venv")
-    p.add_argument("what", choices=["statusline", "task", "env"])
+                                     "scheduled tasks, run from a stable copy in ~/.moni_token/venv; vscode-ext copies "
+                                     "the launcher's VS Code extension into ~/.vscode/extensions (ADR-0017, local "
+                                     "files only)")
+    p.add_argument("what", choices=["statusline", "task", "env", "vscode-ext"])
+    p.add_argument("--extensions-dir", type=Path, help="vscode-ext: VS Code extensions folder (default "
+                                                       "~/.vscode/extensions)")
     p.add_argument("--source", type=Path, help="folder to install from (default: the folder this code runs from)")
     p.add_argument("--dry-run", action="store_true", help="statusline: show the change, write nothing")
     p.add_argument("--replace", action="store_true", help="statusline: replace another command instead of wrapping it")
-    p.add_argument("--remove", action="store_true", help="statusline: undo (unwrap); task: remove both tasks")
+    p.add_argument("--remove", action="store_true", help="statusline: undo (unwrap); task: remove both tasks; "
+                                                         "vscode-ext: remove the extension and its extensions.json entry")
     p.add_argument("--settings", type=Path, help="statusline: settings.json to edit (default ~/.claude/settings.json)")
     p.add_argument("--interval", type=int, default=2, help="task: minutes")
     p.add_argument("--no-battery", action="store_true")
@@ -170,6 +175,9 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "open":
         from .plugin import main_open
         return main_open(a.page, a.port, not a.no_browser)
+    if a.cmd == "setup" and a.what == "vscode-ext":
+        from .vscodeext import main_setup
+        return main_setup(a.remove, a.extensions_dir)
     if a.cmd == "setup":
         from . import plugin
         if a.what == "statusline":
