@@ -17,7 +17,7 @@ Example: [`docs/langgraph/example-graph.json`](langgraph/example-graph.json).
 | `title` | no | up to 80 characters (default: `graph_id`) |
 | `owner` | no | `{"project": "<folder>", "session": "<Claude Code session id>"}`; both optional |
 | `checkpoint_db` | yes | your LangGraph SQLite checkpoint file; a relative path is taken from the owning project folder |
-| `thread` | no | `"date"` (default: each run's `thread_id` is its date, `YYYY-MM-DD`) or `"id"` (placed by the board's times) |
+| `thread` | no | `"date"` (default: each run's `thread_id` is its date, `YYYY-MM-DD`) or `"id"` (any thread id, e.g. one long-lived `main` or one per task: shown as thread rows, threads in progress first; several id graphs may share one checkpoint file) |
 | `nodes` | yes | 1-40 of `{"id", "label" (<= 40), "kind": "rule"\|"judge"\|"human", "days": ["mon", ...]}`; no `days` = every day; ids may not contain `__` |
 | `edges` | no | `[from, to]` pairs inside this graph; no cycles (keep loops inside a node) |
 | `depends_on` | no | `{"node": "<this graph's node>", "after": "<other graph_id>:<node>"}`: cross-graph links for the global view |

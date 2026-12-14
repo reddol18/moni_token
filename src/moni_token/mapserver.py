@@ -316,7 +316,7 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
                 from . import lgpage
                 one = lambda k: (q.get(k) or [""])[0][:300]
                 d = lgpage.gather(one("project"), one("session"))
-                html = (lgpage.render_week(d, lg, one("week")) if u.path == "/lg" else
+                html = (lgpage.render_week(d, lg, one("week"), all_=one("all")) if u.path == "/lg" else
                         lgpage.render_graph(d, lg) if u.path == "/lg/graph" else lgpage.render_pending(d, lg))
                 return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
             if u.path == "/api/state":

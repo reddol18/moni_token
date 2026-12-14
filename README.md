@@ -654,10 +654,18 @@ resume command.
 - **Look**: `/lg` (weekly table: ✅ done, ⏸ waiting, ❌ failed, 🕒 scheduled, ○ no record, — not scheduled; week
   picker; project and session filters), `/lg/graph` (all graphs with cross-graph dependencies, server-rendered SVG),
   `/lg/pending` (waiting nodes with the resume command to copy).
+- **Graphs run by thread id** (`"thread": "id"`, e.g. one long-lived `main` thread, or one thread per task;
+  issue https://github.com/reddol18/moni_token/issues/27): `/lg` shows them as thread rows instead of the weekly
+  table. Threads with a node waiting, failed or running come first, however long ago it was recorded; completed
+  threads follow, latest 10 (`?all=<graph_id>` shows all). `/lg/graph` colours a node failed / waiting / running if
+  any active thread is in that state there (×N threads), else by the newest thread. Waits stay in `/lg/pending` and
+  `lg pending` until they are resumed.
 - **SessionStart hook**: `moni-token lg pending --one-line` prints `⏸ 3 waiting` (`⏸ 대기 3건` in Korean) and nothing
   when nothing waits; `--json` lists graph, thread, node, label, reason, at, resume_command.
 - **What is read**: the latest checkpoint per thread, opened read-only (`sqlite3` `mode=ro`, `immutable=1` when no
-  `-wal` file exists), and in it only the `board` channel; objects in your state are never rebuilt and pickle blobs are
+  `-wal` file exists), and in it only the `board` channel, plus `board` writes still pending on it (a node resumed
+  while a parallel sibling still waits). The newest 400 threads and every older thread still in progress are read
+  (up to 5000 threads per read); objects in your state are never rebuilt and pickle blobs are
   never loaded. Only node, status, time and a short reason reach a page. Tested with langgraph 1.3.3 and
   langgraph-checkpoint-sqlite 3.2.0. Without the `langgraph` extra the page shows the schedule and says so.
 

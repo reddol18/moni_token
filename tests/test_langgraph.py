@@ -6,6 +6,7 @@ import threading
 from datetime import date, datetime, timedelta, timezone
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
+from typing import Annotated
 
 import pytest
 
@@ -352,6 +353,226 @@ def test_board_cleaning_drops_everything_unknown():
          "close": "not a dict"}
     out = lgread.clean_board(b, {"scan", "jobs", "close"})
     assert list(out) == ["scan"] and set(out["scan"]) == {"status", "at", "reason"} and len(out["scan"]["reason"]) == 40
+
+
+# ---- issue #27: id-threaded graphs (sea-game's roadmap / task pattern) ----------------------------------------------
+
+ROAD_CMD = "uv run pipeline.py roadmap resume {node} --answer \"<json>\""
+TASK_CMD = "uv run pipeline.py task resume {thread} {node} --answer \"<json>\""
+
+
+def road_spec(db):
+    """sea-game's roadmap shape: one `main` thread, a rule node, then human stages; m2 and m3 branch and merge."""
+    return {"graph_id": "sea.roadmap", "title": "개발 단계", "checkpoint_db": str(db), "thread": "id",
+            "nodes": [{"id": "foundation", "label": "토대"}, {"id": "m0_criteria", "label": "M0 기준", "kind": "human"},
+                      {"id": "m1_force", "label": "M1", "kind": "human"}, {"id": "m2_wealth", "label": "M2", "kind": "human"},
+                      {"id": "m3_influence", "label": "M3", "kind": "human"},
+                      {"id": "m4_events", "label": "M4", "kind": "human"}],
+            "edges": [["foundation", "m0_criteria"], ["m0_criteria", "m1_force"], ["m1_force", "m2_wealth"],
+                      ["m1_force", "m3_influence"], ["m2_wealth", "m4_events"], ["m3_influence", "m4_events"]],
+            "resume_command": ROAD_CMD}
+
+
+def task_spec(db):
+    """sea-game's task shape: one thread per task id, in the SAME checkpoint file as the roadmap."""
+    return {"graph_id": "sea.task", "title": "작업 한 건", "checkpoint_db": str(db), "thread": "id",
+            "nodes": [{"id": "stage_check", "label": "단계 확인"}, {"id": "brief", "label": "발주서", "kind": "judge"},
+                      {"id": "approve", "label": "승인", "kind": "human"}, {"id": "close", "label": "기록"}],
+            "edges": [["stage_check", "brief"], ["brief", "approve"], ["approve", "close"]],
+            "depends_on": [{"node": "stage_check", "after": "sea.roadmap:foundation"}],
+            "resume_command": TASK_CMD}
+
+
+class SeaState(lg.BoardState, total=False):
+    thread: str
+    title: str
+    jd: str                                     # the owner's personal data: must never come out
+    results: Annotated[dict, lg.merge_board]    # parallel nodes write in the same step: dict-merge reducer
+    answers: Annotated[dict, lg.merge_board]
+
+
+def _unwrap(w):
+    return w.get("answer") if isinstance(w, dict) and "answer" in w else w
+
+
+def _human(nid):
+    def fn(state, wrapped):
+        return {"answers": {nid: _unwrap(wrapped)}, lg.REASON: "승인"}
+    return fn
+
+
+def road_app(saver, db):
+    nodes = {n["id"]: _human(n["id"]) for n in road_spec(db)["nodes"] if n.get("kind") == "human"}
+    nodes["foundation"] = lambda s: {"results": {"foundation": {"jd": SECRET}}, lg.REASON: "완료"}
+    return lg.build(road_spec(db), nodes, SeaState).compile(checkpointer=saver)
+
+
+def task_app(saver, db):
+    nodes = dict(stage_check=lambda s: {"results": {"stage_check": {"ok": True}}, lg.REASON: "M0 확인"},
+                 brief=_human("brief"), approve=_human("approve"),
+                 close=lambda s: {"results": {"close": {"line": SECRET}}, lg.REASON: "기록"})
+    return lg.build(task_spec(db), nodes, SeaState,
+                    prompts={"approve": lambda s: "사용자 승인: " + s.get("title", "")}).compile(checkpointer=saver)
+
+
+def resume_node(app, thread, node, answer):
+    """sea-game's runner: always {interrupt_id: {"answer": ...}}, because waits run in parallel."""
+    snap = app.get_state(lg.config(thread))
+    task = next(t for t in snap.tasks if t.interrupts and t.name == node)
+    lg.resume(app, thread, {task.interrupts[0].id: {"answer": answer}})
+
+
+def statuses(r, thread):
+    th = next(t for t in r["threads"] if t["thread"] == thread)
+    return {k: v["status"] for k, v in th["board"].items()}
+
+
+def test_parallel_waits_resume_by_interrupt_id_and_merge_board(tmp_path, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(lg, "_now", clock)
+    db = tmp_path / "cp.sqlite"
+    spec = lgspec.validate(road_spec(db))[0]
+    with SqliteSaver.from_conn_string(str(db)) as saver:
+        app = road_app(saver, db)
+        lg.run(app, "main", {"thread": "main", "results": {}, "answers": {}})
+        assert statuses(lgread.read_boards(spec), "main") == {"foundation": "done", "m0_criteria": "waiting"}
+        resume_node(app, "main", "m0_criteria", {"approved": True})
+        resume_node(app, "main", "m1_force", {"approved": True})
+        r = lgread.read_boards(spec)
+        assert statuses(r, "main") == {"foundation": "done", "m0_criteria": "done", "m1_force": "done",
+                                       "m2_wealth": "waiting", "m3_influence": "waiting"}       # two waits in parallel
+        assert [x["node"] for x in lgread.pending([spec], {spec["graph_id"]: r})] == ["m2_wealth", "m3_influence"]
+        # resume only one of the parallel waits: LangGraph keeps its update as a pending write (no new checkpoint)
+        resume_node(app, "main", "m2_wealth", {"approved": True, "note": "x"})
+        snap = app.get_state(lg.config("main"))
+        assert [t.name for t in snap.tasks if t.interrupts] == ["m3_influence"]
+        assert snap.values["board"]["m2_wealth"]["status"] == "done"
+        r = lgread.read_boards(spec)
+        assert statuses(r, "main")["m2_wealth"] == "done" and statuses(r, "main")["m3_influence"] == "waiting"
+        assert [x["node"] for x in lgread.pending([spec], {spec["graph_id"]: r})] == ["m3_influence"]
+        # the other one: the merge node (defer) waits next, answers of both branches merged by the reducer
+        resume_node(app, "main", "m3_influence", {"approved": True})
+        r = lgread.read_boards(spec)
+        assert statuses(r, "main")["m3_influence"] == "done" and statuses(r, "main")["m4_events"] == "waiting"
+        assert set(app.get_state(lg.config("main")).values["answers"]) == {
+            "m0_criteria", "m1_force", "m2_wealth", "m3_influence"}
+    rows = lgread.thread_rows(spec, r["threads"])
+    assert [x["thread"] for x in rows["active"]] == ["main"] and rows["active"][0]["state"] == "waiting"
+    assert SECRET not in json.dumps(r, ensure_ascii=False)
+
+
+@pytest.fixture
+def sea(tmp_path, home, monkeypatch):
+    """Roadmap `main` waits since 2026-11-16 (weeks ago); then task threads in the same file, all newer."""
+    clock = Clock()
+    clock.t = datetime(2026, 11, 16, 9, 0, tzinfo=KST)
+    monkeypatch.setattr(lg, "_now", clock)
+    proj = tmp_path / "sea-game"
+    proj.mkdir()
+    db = proj / "checkpoints.sqlite"
+    with SqliteSaver.from_conn_string(str(db)) as saver:
+        lg.run(road_app(saver, db), "main", {"thread": "main", "results": {}, "answers": {}})
+        clock.t = datetime(2026, 12, 14, 9, 0, tzinfo=KST)
+        tapp = task_app(saver, db)
+        done = [f"2026-12-14-t{i}" for i in range(6)]
+        for th in done:                                               # six finished tasks
+            lg.run(tapp, th, {"thread": th, "title": "loop", "jd": SECRET, "results": {}, "answers": {}})
+            resume_node(tapp, th, "brief", {"brief": "b.md"})
+            resume_node(tapp, th, "approve", {"approved": True})
+        lg.run(tapp, "2026-12-15-wait", {"thread": "x", "title": "loop", "jd": SECRET, "results": {}, "answers": {}})
+        resume_node(tapp, "2026-12-15-wait", "brief", {"brief": "b.md"})      # waits at approve
+        lg.run(tapp, "2026-12-15-new", {"thread": "x", "title": "loop", "jd": SECRET, "results": {}, "answers": {}})  # waits at brief
+    for s in (road_spec(db), task_spec(db)):
+        assert lgspec.register(s, project=str(proj), session="sea-1")[0]
+    return dict(db=db, project=proj, done=done)
+
+
+def test_long_lived_wait_survives_the_read_limit(sea, monkeypatch, capsys):
+    monkeypatch.setattr(lgread, "MAX_THREADS", 3)        # 8 task threads are newer than roadmap `main`
+    d = lgpage.gather()
+    road = d["boards"]["sea.roadmap"]
+    assert road["total"] == 9 and [t["thread"] for t in road["threads"]] == ["main"]   # task threads dropped here
+    assert statuses(road, "main") == {"foundation": "done", "m0_criteria": "waiting"}
+    task = d["boards"]["sea.task"]
+    kept = [t["thread"] for t in task["threads"]]
+    assert "main" not in kept and {"2026-12-15-wait", "2026-12-15-new"} <= set(kept)
+    assert task["omitted"] == 5 and len(kept) == 3                     # 3 newest (2 waiting + 1 done), 5 old done cut
+    # the wait recorded on 2026-11-16 is shown weeks later: thread view, pending page, CLI
+    html = lgpage.render_week(d, "ko", today=date(2026, 12, 17))
+    main_part = html.split("<main>")[1]
+    assert "M0 기준" in main_part and "11-16 09:" in main_part and "진행 중 1개" in main_part
+    assert "최근 3개보다 오래된 완료 스레드 5개" in main_part and SECRET not in html
+    assert "M0 기준" in lgpage.render_pending(d, "ko")
+    assert main(["--lang", "en", "lg", "pending", "--one-line"]) == 0
+    assert capsys.readouterr().out == "⏸ 3 waiting\n"
+    assert main(["lg", "pending", "--json"]) == 0
+    items = json.loads(capsys.readouterr().out)
+    assert [(x["graph"], x["thread"], x["node"]) for x in items] == [
+        ("sea.roadmap", "main", "m0_criteria"), ("sea.task", "2026-12-15-wait", "approve"),
+        ("sea.task", "2026-12-15-new", "brief")]
+    assert items[0]["resume_command"] == ROAD_CMD.format(node="m0_criteria")
+    assert items[1]["resume_command"] == TASK_CMD.format(thread="2026-12-15-wait", node="approve")
+    assert SECRET not in json.dumps(items, ensure_ascii=False)
+    # with a cap above the thread count every task thread is read
+    assert len(lgread.read_boards(lgspec.load("sea.task"), max_threads=400)["threads"]) == 8
+
+
+def test_thread_rows_view_active_first_done_limited(sea, monkeypatch):
+    monkeypatch.setattr(lgread, "DONE_LIMIT", 2)
+    d = lgpage.gather()
+    s = next(x for x in d["specs"] if x["graph_id"] == "sea.task")
+    tr = lgread.thread_rows(s, d["boards"]["sea.task"]["threads"])
+    assert [r["thread"] for r in tr["active"]] == ["2026-12-15-new", "2026-12-15-wait"]
+    assert tr["done_total"] == 6 and len(tr["done"]) == 2 and tr["done_hidden"] == 4
+    wait = {c["node"]: c["state"] for c in tr["active"][1]["cells"]}
+    assert wait == {"stage_check": "done", "brief": "done", "approve": "waiting", "close": "scheduled"}
+    assert {c["state"] for c in tr["done"][0]["cells"]} == {"done"}
+    html = lgpage.render_week(d, "ko", today=date(2026, 12, 17))
+    assert "완료 6개 중 최근 2개" in html and "all=sea.task" in html and "모두 보기" in html
+    assert "2026-12-15-wait" in html and "사용자 승인: " in html
+    assert html.count("<b>2026-12-14 – 2026-12-20</b>") == 0          # no week navigation for id graphs only
+    full = lgpage.render_week(d, "ko", today=date(2026, 12, 17), all_="sea.task")
+    assert all(th in full for th in sea["done"]) and "최근 2개만 보기" in full
+    # date-thread graphs on the same page keep their weekly table
+    assert lgread.thread_rows(s, [])["active"] == []
+
+
+def test_global_graph_colours_id_threads_by_active_threads(sea):
+    d = lgpage.gather()
+    m = lgpage.graph_model(d, date(2026, 12, 17))
+    b = m["boxes"]
+    assert b["sea.roadmap:foundation"]["state"] == "done"
+    assert b["sea.roadmap:m0_criteria"]["state"] == "waiting" and b["sea.roadmap:m1_force"]["state"] == "scheduled"
+    assert b["sea.task:brief"]["state"] == "waiting" and b["sea.task:brief"]["count"] == 1
+    assert b["sea.task:approve"]["state"] == "waiting"
+    assert b["sea.task:stage_check"]["state"] == "done"             # newest thread's record
+    assert b["sea.task:close"]["state"] == "scheduled"              # newest thread has not reached it
+    assert {(e["a"], e["b"]) for e in m["edges"] if e["cross"]} == {("sea.roadmap:foundation", "sea.task:stage_check")}
+    html = lgpage.render_graph(d, "ko", today=date(2026, 12, 17))
+    assert "진행 중 스레드 2개" in html and "진행 중 스레드 1개" in html and "스레드 id 그래프의 색" in html
+    assert "11-16 09:" in html and SECRET not in html
+
+
+def test_id_colour_counts_parallel_threads():
+    s = lgspec.validate(task_spec("x.sqlite"))[0]
+    at = "2026-12-14T09:00:00+09:00"
+    w = lambda: dict(status="waiting", at=at, reason="")
+    threads = [dict(thread="a", board={"stage_check": dict(status="done", at=at, reason=""), "brief": w()}),
+               dict(thread="b", board={"stage_check": dict(status="failed", at=at, reason="x"), "brief": w()}),
+               dict(thread="c", board={})]
+    cur = lgread.id_current(s, threads)
+    assert cur["brief"] == dict(state="waiting", at=at, reason="", count=2)
+    assert cur["stage_check"]["state"] == "failed" and cur["stage_check"]["count"] == 1
+
+
+def test_real_checkpoint_shape_is_read_only(sea):
+    db = sea["db"]
+    before = digest(db)
+    d = lgpage.gather()
+    lgpage.render_week(d, "en")
+    lgpage.render_graph(d, "en")
+    lgpage.render_pending(d, "en")
+    assert digest(db) == before and sorted(p.name for p in db.parent.iterdir()) == ["checkpoints.sqlite"]
 
 
 @pytest.fixture

@@ -2,6 +2,19 @@
 
 ## 0.3.0 — unreleased
 
+- **LangGraph board: graphs run by thread id** (issue https://github.com/reddol18/moni_token/issues/27, ADR-0014
+  addendum).
+  - `/lg` shows `thread: "id"` graphs as thread rows (rows = threads, columns = nodes): threads with a node waiting,
+    failed or running first, whatever day they were recorded; completed threads newest first, latest 10 unless
+    `?all=<graph_id>`. `thread: "date"` graphs keep the weekly table.
+  - Read limit: the newest 400 threads plus every older active thread (up to 5000 looked at per read, decoded
+    boards cached per checkpoint id), so a thread waiting for weeks is no longer pushed out by newer ones.
+  - Parallel waits: the board merges `board` writes still pending on the latest checkpoint, so a node resumed with
+    `{interrupt_id: answer}` shows done while its sibling still waits (before, both showed waiting).
+  - Shared checkpoint files: an id-threaded graph skips threads that hold none of its nodes (another graph's threads).
+  - `/lg/graph` colours id-threaded graphs by active threads (failed > waiting > running, with a thread count),
+    else the newest thread's record; times from other days show the date.
+
 - **Launcher** (issue https://github.com/reddol18/moni_token/issues/25, [ADR-0016](docs/adr/0016-launcher.md)): page
   `/launch` (a tab on served pages) opens chosen projects in one VS Code window, a multi-root workspace with one `claude`
   terminal per project (new session or `claude -c`).

@@ -1,7 +1,8 @@
 """Read-only reader of the agreed `board` channel in LangGraph SQLite checkpoints (issue #26, ADR-0014).
 
 What it reads: for each thread, the latest checkpoint in the root namespace, and in it only
-`channel_values["board"]`: {node_id: {"status", "at", "reason"}}. Every other channel is dropped right after the
+`channel_values["board"]`: {node_id: {"status", "at", "reason"}}, plus the `board`-channel rows of the `writes`
+table still pending on that checkpoint (issue #27: parallel waits). Every other channel is dropped right after the
 blob is decoded and never leaves this module; the board itself is filtered down to known node ids, a known status,
 a parsable time and a reason cut to 40 characters.
 
@@ -16,13 +17,19 @@ Schema checked against langgraph 1.3.3, langgraph-checkpoint 4.3.2 and langgraph
 """
 import json
 import sqlite3
+from collections import OrderedDict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from .lgspec import DAYS, STATUSES, THREAD_RX, fill_command, node_id_ok, short
 
-MAX_THREADS = 400
+MAX_THREADS = 400      # the newest threads, always kept
+MAX_SCAN = 5000        # threads looked at per read: beyond MAX_THREADS only active ones (waiting/failed/running) stay
+CACHE_MAX = 20000      # decoded boards of checkpoint blobs (immutable per checkpoint_id), kept between requests
+DONE_LIMIT = 10        # completed id-threads shown per graph unless "show all"
+ACTIVE = ("waiting", "failed", "running")
 NEEDED_COLUMNS = {"thread_id", "checkpoint_ns", "checkpoint_id", "type", "checkpoint"}
+WRITE_COLUMNS = {"thread_id", "checkpoint_ns", "checkpoint_id", "task_id", "idx", "channel", "type", "value"}
 TESTED = dict(langgraph="1.3.3", checkpoint="4.3.2", checkpoint_sqlite="3.2.0")
 
 
@@ -54,15 +61,18 @@ def _connect_ro(db: Path) -> sqlite3.Connection:
     return con
 
 
-def _decode_board(typ: str, blob, mp) -> object:
+def _unpack(typ: str, blob, mp) -> object:
     if blob is None:
         return None
     if typ == "msgpack":
-        cp = mp.unpackb(blob, ext_hook=lambda code, data: _OPAQUE, option=mp.OPT_NON_STR_KEYS)
-    elif typ == "json":
-        cp = json.loads(blob)
-    else:                     # "pickle", "bytes", "null", or a future type: not read
-        return None
+        return mp.unpackb(blob, ext_hook=lambda code, data: _OPAQUE, option=mp.OPT_NON_STR_KEYS)
+    if typ == "json":
+        return json.loads(blob)
+    return None               # "pickle", "bytes", "null", or a future type: not read
+
+
+def _decode_board(typ: str, blob, mp) -> object:
+    cp = _unpack(typ, blob, mp)
     if not isinstance(cp, dict):
         return None
     cv = cp.get("channel_values")
@@ -99,39 +109,108 @@ def clean_board(board, node_ids: set[str]) -> dict:
     return out
 
 
-def read_boards(spec: dict, max_threads: int = MAX_THREADS) -> dict:
-    """{"state": ok | no_lib | no_file | unreadable | unsupported, "threads": [{"thread", "board"}] (newest first)}."""
+_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
+
+
+def _cached_board(key: tuple, load) -> dict:
+    """The cleaned board of one checkpoint blob. A checkpoint_id's blob never changes, so it is decoded once."""
+    if key in _CACHE:
+        _CACHE.move_to_end(key)
+        return _CACHE[key]
+    board = load()
+    _CACHE[key] = board
+    while len(_CACHE) > CACHE_MAX:
+        _CACHE.popitem(last=False)
+    return board
+
+
+def merge_entries(board: dict, update: dict) -> dict:
+    """Pending `board` writes on top of the checkpoint's board, per node the later `at` (ties: the later write)."""
+    out = dict(board)
+    for nid, e in update.items():
+        if (e.get("at") or "") >= ((out.get(nid) or {}).get("at") or ""):
+            out[nid] = e
+    return out
+
+
+def is_active(board: dict) -> bool:
+    return any(e["status"] in ACTIVE for e in board.values())
+
+
+def read_boards(spec: dict, max_threads: int | None = None, max_scan: int | None = None) -> dict:
+    """{"state": ok | no_lib | no_file | unreadable | unsupported, "threads": [{"thread", "board"}] (newest first),
+    "total": threads in the file, "scanned": threads looked at, "omitted": completed threads past max_threads}.
+
+    Per thread: the latest root checkpoint's board plus the `board` writes still pending on it. Pending writes
+    matter when nodes wait in parallel: resuming one of them with {interrupt_id: answer} finishes that task, but
+    LangGraph keeps its update in the `writes` table (no new checkpoint) until every task of the step is done.
+
+    Read limit: the newest `max_threads` threads are kept; among older threads (up to `max_scan`) the active ones -
+    any node waiting, failed or running - are kept too, so a long-lived thread that waits for weeks is never pushed
+    out by newer threads. Boards of id-threaded graphs that hold none of the spec's nodes are dropped (another
+    graph's thread in a shared checkpoint file, or a thread that has not recorded anything yet)."""
+    max_threads = MAX_THREADS if max_threads is None else max_threads
+    max_scan = MAX_SCAN if max_scan is None else max_scan
     mp = decoder()
     if mp is None:
-        return dict(state="no_lib", threads=[])
+        return dict(state="no_lib", threads=[], total=0, scanned=0, omitted=0)
     db = Path(spec["checkpoint_db"])
     if not db.is_file():
-        return dict(state="no_file", threads=[])
+        return dict(state="no_file", threads=[], total=0, scanned=0, omitted=0)
     ids = {n["id"] for n in spec["nodes"]}
+    ids_key = tuple(sorted(ids))
+    dbkey = str(db.resolve())
     try:
         con = _connect_ro(db)
         try:
             cols = {r[1] for r in con.execute("PRAGMA table_info(checkpoints)")}
             if not NEEDED_COLUMNS <= cols:
-                return dict(state="unsupported", threads=[])
-            rows = con.execute(
-                "SELECT c.thread_id, c.type, c.checkpoint FROM checkpoints c JOIN (SELECT thread_id, "
-                "MAX(checkpoint_id) AS m FROM checkpoints WHERE checkpoint_ns = '' GROUP BY thread_id "
-                "ORDER BY m DESC LIMIT ?) l ON c.thread_id = l.thread_id AND c.checkpoint_id = l.m "
-                "AND c.checkpoint_ns = '' ORDER BY l.m DESC", (max_threads,)).fetchall()
+                return dict(state="unsupported", threads=[], total=0, scanned=0, omitted=0)
+            wcols = {r[1] for r in con.execute("PRAGMA table_info(writes)")}
+            total = con.execute("SELECT COUNT(DISTINCT thread_id) FROM checkpoints WHERE checkpoint_ns = ''").fetchone()[0]
+            heads = con.execute(
+                "SELECT thread_id, MAX(checkpoint_id) AS m FROM checkpoints WHERE checkpoint_ns = '' "
+                "GROUP BY thread_id ORDER BY m DESC LIMIT ?", (max_scan,)).fetchall()
+            pend: dict[str, list] = {}
+            if WRITE_COLUMNS <= wcols:
+                for thread, typ, value in con.execute(
+                        "SELECT w.thread_id, w.type, w.value FROM writes w JOIN (SELECT thread_id, MAX(checkpoint_id) "
+                        "AS m FROM checkpoints WHERE checkpoint_ns = '' GROUP BY thread_id ORDER BY m DESC LIMIT ?) h "
+                        "ON w.thread_id = h.thread_id AND w.checkpoint_id = h.m AND w.checkpoint_ns = '' "
+                        "WHERE w.channel = 'board' ORDER BY w.thread_id, w.task_id, w.idx", (max_scan,)):
+                    pend.setdefault(thread, []).append((typ, value))
+
+            def load(thread, cid):
+                row = con.execute("SELECT type, checkpoint FROM checkpoints WHERE thread_id = ? AND checkpoint_ns = '' "
+                                  "AND checkpoint_id = ?", (thread, cid)).fetchone()
+                try:
+                    return clean_board(_decode_board(row[0], row[1], mp) if row else None, ids)
+                except Exception:   # a blob we cannot decode is skipped, never shown
+                    return {}
+            boards = []
+            for thread, cid in heads:
+                if not (isinstance(thread, str) and len(thread) <= 200):
+                    continue
+                board = _cached_board((dbkey, thread, cid, ids_key), lambda: load(thread, cid))
+                for typ, value in pend.get(thread, ()):
+                    try:
+                        board = merge_entries(board, clean_board(_unpack(typ, value, mp), ids))
+                    except Exception:
+                        continue
+                boards.append((thread, board))
         finally:
             con.close()
     except sqlite3.Error:
-        return dict(state="unreadable", threads=[])
-    threads = []
-    for thread, typ, blob in rows:
-        try:
-            board = _decode_board(typ, blob, mp)
-        except Exception:     # a blob we cannot decode is skipped, never shown
-            board = None
-        if isinstance(thread, str) and len(thread) <= 200:
-            threads.append(dict(thread=thread, board=clean_board(board, ids)))
-    return dict(state="ok", threads=threads)
+        return dict(state="unreadable", threads=[], total=0, scanned=0, omitted=0)
+    threads, omitted = [], 0
+    for i, (thread, board) in enumerate(boards):
+        if spec["thread"] == "id" and not board:
+            continue
+        if i < max_threads or is_active(board):
+            threads.append(dict(thread=thread, board=board))
+        else:
+            omitted += 1
+    return dict(state="ok", threads=threads, total=total, scanned=len(heads), omitted=omitted)
 
 
 def thread_day(spec: dict, thread: str) -> date | None:
@@ -191,14 +270,69 @@ def week_table(spec: dict, threads: list[dict], week_start: date, today: date) -
     return dict(days=[r["day"] for r in rows], rows=rows)
 
 
+def _summary(board: dict) -> str:
+    sts = {e["status"] for e in board.values()}
+    return next((s for s in ("failed", "waiting", "running") if s in sts), "done")
+
+
+def thread_rows(spec: dict, threads: list[dict], done_limit: int | None = None, show_all: bool = False) -> dict:
+    """The view of an id-threaded graph (issue #27): rows are threads, columns the nodes.
+    Active threads (any node waiting / failed / running) come first, whatever day they were recorded, most recently
+    updated first; then completed threads, newest first, at most `done_limit` unless `show_all`.
+    Cell state: the board's status, or `scheduled` (not reached yet) in an active thread, `none` in a completed one."""
+    done_limit = DONE_LIMIT if done_limit is None else done_limit
+    active, done = [], []
+    for th in threads:
+        b = th["board"]
+        if not b:
+            continue
+        on = is_active(b)
+        cells = []
+        for n in spec["nodes"]:
+            e = b.get(n["id"])
+            cells.append(dict(node=n["id"], state=e["status"], at=e["at"], reason=e["reason"]) if e
+                         else dict(node=n["id"], state="scheduled" if on else "none"))
+        ats = [e["at"] for e in b.values() if e.get("at")]
+        waits = [e["at"] for e in b.values() if e["status"] == "waiting" and e.get("at")]
+        row = dict(thread=th["thread"], state=_summary(b), last=max(ats) if ats else None,
+                   since=min(waits) if waits else None, cells=cells)
+        (active if on else done).append(row)
+    key = lambda r: r["last"] or ""
+    active.sort(key=key, reverse=True)
+    done.sort(key=key, reverse=True)
+    shown = done if show_all else done[:done_limit]
+    return dict(active=active, done=shown, done_total=len(done), done_hidden=len(done) - len(shown))
+
+
+def id_current(spec: dict, threads: list[dict]) -> dict:
+    """How the global view colours an id-threaded graph (issue #27, ADR-0014 addendum). Per node: `failed` if any
+    active thread failed there, else `waiting` if any active thread waits there, else `running` if any runs there -
+    with the number of such threads; otherwise the newest thread's record; otherwise `scheduled`."""
+    act = [t for t in threads if t["board"] and is_active(t["board"])]
+    newest = next((t for t in threads if t["board"]), None)
+    out = {}
+    for n in spec["nodes"]:
+        hits = {s: [t["board"][n["id"]] for t in act if (t["board"].get(n["id"]) or {}).get("status") == s]
+                for s in ACTIVE}
+        st = next((s for s in ("failed", "waiting", "running") if hits[s]), None)
+        if st:
+            e = max(hits[st], key=lambda x: x.get("at") or "")
+            out[n["id"]] = dict(state=st, at=e["at"], reason=e["reason"], count=len(hits[st]))
+        elif newest and n["id"] in newest["board"]:
+            e = newest["board"][n["id"]]
+            out[n["id"]] = dict(state=e["status"], at=e["at"], reason=e["reason"])
+        else:
+            out[n["id"]] = dict(state="scheduled")
+    return out
+
+
 def current(spec: dict, threads: list[dict], today: date) -> tuple[str | None, dict]:
-    """The run the global view colours by: today's thread for date threads, else the newest thread.
-    Returns (thread id or None, {node_id: cell})."""
-    th = None
-    if spec["thread"] == "date":
-        th = next((t for t in threads if thread_day(spec, t["thread"]) == today), None)
-    elif threads:
-        th = threads[0]
+    """The run the global view colours by: today's thread for date threads; for id threads see `id_current`
+    (the returned thread is then the newest one). Returns (thread id or None, {node_id: cell})."""
+    if spec["thread"] == "id":
+        newest = next((t["thread"] for t in threads if t["board"]), None)
+        return newest, id_current(spec, threads)
+    th = next((t for t in threads if thread_day(spec, t["thread"]) == today), None)
     out = {}
     for n in spec["nodes"]:
         e = th["board"].get(n["id"]) if th else None

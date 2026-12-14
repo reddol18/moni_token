@@ -31,7 +31,8 @@ min-width:0;overflow-x:auto}.note{border-left:3px solid var(--warn)}.empty{color
 align-items:center}.bar select,.bar input,.bar button{font:inherit;font-size:12px;padding:2px 6px;border-radius:6px;
 border:1px solid var(--border);background:var(--surface-1);color:var(--text-primary)}
 table.wk td,table.wk th{border-bottom:1px solid var(--grid);min-width:110px}table.wk tbody tr:nth-child(even) td{background:none}
-table.wk tr.today th{color:var(--line)}td.c{border-left:3px solid transparent}
+table.wk tr.today th{color:var(--line)}table.wk tr.sec th{background:var(--surface-2);text-align:left;font-size:12px;
+font-weight:600}td.c{border-left:3px solid transparent}
 td.c .lbl{font-size:12px}td.c .r{font-size:12px;color:var(--text-secondary);overflow-wrap:anywhere}
 .lg{display:flex;gap:14px;flex-wrap:wrap;color:var(--text-secondary);font-size:12px;margin:6px 0}
 .lg i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:-1px}
@@ -133,7 +134,69 @@ def _owner(s: dict) -> str:
     return escape(Path(p).name if p else "") + (f' · <span class="mono">{escape(ses[:8])}</span>' if ses else "")
 
 
-def render_week(d: dict, lang: str, week: str = "", today: date | None = None) -> str:
+def _cell_html(c: dict, n: dict, lang: str, day: str | None) -> str:
+    st = c["state"]
+    lab = t("p.lg.st." + st, lang)
+    tm = _hm(c.get("at"), day)
+    reason = c.get("reason") or ""
+    tip = " · ".join(x for x in (n["label"], lab, tm, reason) if x)
+    body = (f'{ICON[st]} <span class="lbl">{escape(lab)}</span>' if st != "na"
+            else f'<span class="k" aria-label="{escape(lab)}">{ICON[st]}</span>')
+    return (f'<td class="c" style="border-left-color:{COLOR[st]}" title="{escape(tip)}">{body}'
+            + (f' <span class="k">{escape(tm)}</span>' if tm else "")
+            + (f'<div class="r">{escape(reason)}</div>' if reason and st in ("waiting", "failed", "done", "running") else "")
+            + "</td>")
+
+
+def _head_row(s: dict, lang: str) -> str:
+    return "".join(f'<th title="{escape(n["id"])} · {_e("p.lg.kind." + n["kind"], lang)}">{escape(n["label"])}'
+                   f'{" <span class=k>(" + _e("p.lg.kind." + n["kind"], lang) + ")</span>" if n["kind"] != "rule" else ""}</th>'
+                   for n in s["nodes"])
+
+
+def _graph_h2(s: dict) -> str:
+    return (f'<h2><span>{escape(s["title"])}</span><span class="k mono">{escape(s["graph_id"])}</span>'
+            f'<span class="k">{_owner(s)}</span></h2>')
+
+
+def render_threads(s: dict, d: dict, lang: str, all_: str = "", week: str = "") -> str:
+    """Thread rows for an id-threaded graph (issue #27). `?all=<graph_id>` shows every completed thread."""
+    gid = s["graph_id"]
+    rd = d["boards"].get(gid, {})
+    show_all = gid in {x.strip() for x in all_.split(",") if x.strip()}
+    tr = lgread.thread_rows(s, rd.get("threads", []), show_all=show_all)
+    ncol = len(s["nodes"]) + 2
+    f = dict(project=d["project"], session=d["session"], week=week)
+
+    def row(r: dict) -> str:
+        cells = "".join(_cell_html(c, n, lang, None) for c, n in zip(r["cells"], s["nodes"]))
+        return (f'<tr class="th-{r["state"]}"><th class="mono">{ICON[r["state"]]} {escape(r["thread"])}</th>{cells}'
+                f'<td class="k">{escape(_hm(r["last"], ""))}</td></tr>')
+    body = [f'<tr class="sec"><th colspan="{ncol}">{_e("p.lg.t.active", lang, n=len(tr["active"]))}</th></tr>']
+    body += [row(r) for r in tr["active"]] or [f'<tr><td colspan="{ncol}" class="empty">{_e("p.lg.t.no_active", lang)}</td></tr>']
+    if tr["done_total"]:
+        if tr["done_hidden"]:
+            label = _e("p.lg.t.done", lang, n=tr["done_total"], shown=len(tr["done"]))
+            link = f' · <a href="{_url("/lg", lang, all=gid, **f)}">{_e("p.lg.t.show_all", lang)}</a>'
+        elif show_all and tr["done_total"] > lgread.DONE_LIMIT:
+            label = _e("p.lg.t.done_all", lang, n=tr["done_total"])
+            link = f' · <a href="{_url("/lg", lang, **f)}">{_e("p.lg.t.show_less", lang, n=lgread.DONE_LIMIT)}</a>'
+        else:
+            label, link = _e("p.lg.t.done_all", lang, n=tr["done_total"]), ""
+        body.append(f'<tr class="sec"><th colspan="{ncol}">{label}{link}</th></tr>')
+        body += [row(r) for r in tr["done"]]
+    notes = []
+    if rd.get("total", 0) > rd.get("scanned", 0):
+        notes.append(_e("p.lg.t.unscanned", lang, n=rd["total"] - rd["scanned"], max=lgread.MAX_SCAN))
+    if rd.get("omitted"):
+        notes.append(_e("p.lg.t.omitted", lang, n=rd["omitted"], max=lgread.MAX_THREADS))
+    return (_graph_h2(s) + f'<div class="card">{_state_note(gid, d, lang)}<p class="k">{_e("p.lg.t.note", lang)}</p>'
+            f'<table class="wk"><thead><tr><th>{_e("p.lg.t.thread", lang)}</th>{_head_row(s, lang)}'
+            f'<th>{_e("p.lg.t.last", lang)}</th></tr></thead><tbody>{"".join(body)}</tbody></table>'
+            + "".join(f'<p class="k">{x}</p>' for x in notes) + "</div>")
+
+
+def render_week(d: dict, lang: str, week: str = "", today: date | None = None, all_: str = "") -> str:
     today = today or date.today()
     try:
         start = lgread.monday(date.fromisoformat(week)) if week else lgread.monday(today)
@@ -150,34 +213,23 @@ def render_week(d: dict, lang: str, week: str = "", today: date | None = None) -
            f'<button type="submit">{_e("p.lg.go", lang)}</button></form>')
     parts = [f'<h1>{_e("p.lg.h1", lang)}</h1><p class="sub">{_e("p.lg.sub", lang)}</p>', _tabs("week", d, lang, week),
              f'<div class="bar">{_filter("/lg", d, lang, dict(week=week))}</div>', _notes(d, lang)]
-    if d["shown"]:
+    if any(s["thread"] == "date" for s in d["shown"]):
         parts.append(f'<div class="bar"><b>{_e("p.lg.week_of", lang, start=wk, end=(start + timedelta(days=6)).isoformat())}'
-                     f'</b>{nav}</div>{_legend(lang)}')
+                     f'</b>{nav}</div>')
+    if d["shown"]:
+        parts.append(_legend(lang))
     for s in d["shown"]:
+        if s["thread"] == "id":     # issue #27: thread rows, waits shown whatever day they were recorded
+            parts.append(render_threads(s, d, lang, all_, week))
+            continue
         tb = lgread.week_table(s, d["boards"][s["graph_id"]]["threads"], start, today)
-        head_row = "".join(f'<th title="{escape(n["id"])} · {_e("p.lg.kind." + n["kind"], lang)}">{escape(n["label"])}'
-                           f'{" <span class=k>(" + _e("p.lg.kind." + n["kind"], lang) + ")</span>" if n["kind"] != "rule" else ""}</th>'
-                           for n in s["nodes"])
         rows = []
         for r in tb["rows"]:
-            cells = []
-            for c, n in zip(r["cells"], s["nodes"]):
-                st = c["state"]
-                lab = t("p.lg.st." + st, lang)
-                tm = _hm(c.get("at"), r["day"])
-                reason = c.get("reason") or ""
-                tip = " · ".join(x for x in (n["label"], lab, tm, reason) if x)
-                body = (f'{ICON[st]} <span class="lbl">{escape(lab)}</span>' if st != "na"
-                        else f'<span class="k" aria-label="{escape(lab)}">{ICON[st]}</span>')
-                cells.append(f'<td class="c" style="border-left-color:{COLOR[st]}" title="{escape(tip)}">{body}'
-                             + (f' <span class="k">{escape(tm)}</span>' if tm else "")
-                             + (f'<div class="r">{escape(reason)}</div>' if reason and st in ("waiting", "failed", "done", "running") else "")
-                             + "</td>")
+            cells = "".join(_cell_html(c, n, lang, r["day"]) for c, n in zip(r["cells"], s["nodes"]))
             rows.append(f'<tr{" class=today" if r["today"] else ""}><th>{_e("p.lg.wd." + r["wd"], lang)} '
-                        f'<span class="k">{r["day"][5:]}</span></th>{"".join(cells)}</tr>')
-        parts.append(f'<h2><span>{escape(s["title"])}</span><span class="k mono">{escape(s["graph_id"])}</span>'
-                     f'<span class="k">{_owner(s)}</span></h2><div class="card">{_state_note(s["graph_id"], d, lang)}'
-                     f'<table class="wk"><thead><tr><th>{_e("p.lg.day", lang)}</th>{head_row}</tr></thead>'
+                        f'<span class="k">{r["day"][5:]}</span></th>{cells}</tr>')
+        parts.append(_graph_h2(s) + f'<div class="card">{_state_note(s["graph_id"], d, lang)}'
+                     f'<table class="wk"><thead><tr><th>{_e("p.lg.day", lang)}</th>{_head_row(s, lang)}</tr></thead>'
                      f'<tbody>{"".join(rows)}</tbody></table></div>')
     return _page("p.title.lg", "".join(parts), lang)
 
@@ -220,9 +272,12 @@ def graph_model(d: dict, today: date) -> dict:
             for j, n in enumerate(ns):
                 c = cur[n["id"]]
                 boxes[f"{gid}:{n['id']}"] = dict(x=x0 + PAD + j * (NW + GX), y=TOP + li * (NH + GY), label=n["label"],
-                                                 node=n["id"], kind=n["kind"], graph=gid, ghost="", **c)
+                                                 node=n["id"], kind=n["kind"], graph=gid, ghost="",
+                                                 day=today.isoformat(), **c)
+        ths = d["boards"][gid]["threads"]
         clusters.append(dict(graph=gid, title=s["title"], owner=s["owner"], x=x0, w=width, h=height, thread=thread,
-                             state=d["boards"][gid]["state"]))
+                             state=d["boards"][gid]["state"], by=s["thread"],
+                             active=sum(1 for x in ths if x["board"] and lgread.is_active(x["board"]))))
         x0 += width + CGAP
         for a, b in s["edges"]:
             edges.append(dict(a=f"{gid}:{a}", b=f"{gid}:{b}", cross=False))
@@ -263,8 +318,12 @@ def render_svg(m: dict, lang: str) -> str:
         title = (_fit(c["title"], 30) if c["graph"] else t("p.lg.g.outside", lang))
         sub = (c["graph"] + (" · " + Path(c["owner"].get("project", "")).name if c["owner"].get("project") else "")
                if c["graph"] else t("p.lg.g.outside_k", lang))
-        when = (t("p.lg.g.thread", lang, thread=c["thread"]) if c["thread"] else t("p.lg.g.no_thread", lang)) \
-            if c["graph"] else ""
+        if not c["graph"]:
+            when = ""
+        elif c.get("by") == "id":
+            when = t("p.lg.g.active", lang, n=c["active"])
+        else:
+            when = t("p.lg.g.thread", lang, thread=c["thread"]) if c["thread"] else t("p.lg.g.no_thread", lang)
         p.append(f'<g><rect x="{c["x"]}" y="0" width="{c["w"]}" height="{c["h"]}" rx="10" fill="var(--surface-2)" '
                  f'stroke="var(--border)"{DASH if not c["graph"] else ""}/>'
                  f'<text class="h" x="{c["x"] + PAD}" y="18">{escape(title)}</text>'
@@ -290,7 +349,10 @@ def render_svg(m: dict, lang: str) -> str:
         st = b.get("state", "na")
         lab = t("p.lg.st." + st, lang) if not b["ghost"] else t("p.lg.g.ghost_" + b["ghost"], lang)
         line2 = f'{ICON[st]} {lab}' if not b["ghost"] else lab
-        tm = _hm(b.get("at"))
+        if b.get("count", 0) > 1:
+            line2 += f" ×{b['count']}"
+            lab += f" ×{b['count']}"
+        tm = _hm(b.get("at"), b.get("day"))
         if tm and not b["ghost"]:
             line2 += f" {tm}"
         tip = " · ".join(x for x in (key, b["label"], lab, tm, b.get("reason") or "") if x)
@@ -311,11 +373,13 @@ def render_graph(d: dict, lang: str, today: date | None = None) -> str:
     if m["clusters"]:
         parts.append(_legend(lang, ("done", "waiting", "failed", "running", "scheduled", "na"))
                      + f'<div class="lg"><span>── {_e("p.lg.g.edge", lang)}</span><span>╌╌ {_e("p.lg.g.cross", lang)}'
-                     f'</span><span>┈ {_e("p.lg.g.ghost", lang)}</span></div>')
+                     f'</span><span>┈ {_e("p.lg.g.ghost", lang)}</span></div>'
+                     + (f'<p class="k">{_e("p.lg.g.id_rule", lang)}</p>'
+                        if any(s["thread"] == "id" for s in d["shown"]) else ""))
         parts.append(f'<div class="card">{render_svg(m, lang)}</div>')
         rows = "".join(f'<tr><td class="mono">{escape(b["graph"] or "")}</td><td>{escape(b["label"])}</td>'
                        f'<td>{ICON[b.get("state", "na")]} {_e("p.lg.st." + b.get("state", "na"), lang)}</td>'
-                       f'<td>{escape(_hm(b.get("at")))}</td><td>{escape(b.get("reason") or "")}</td></tr>'
+                       f'<td>{escape(_hm(b.get("at"), b.get("day")))}</td><td>{escape(b.get("reason") or "")}</td></tr>'
                        for b in m["boxes"].values() if not b["ghost"])
         deps = "".join(f'<li class="mono">{escape(e["a"])} → {escape(e["b"])}</li>' for e in m["edges"] if e["cross"])
         parts.append(f'<details class="card"><summary class="k">{_e("p.lg.g.table", lang)}</summary><table><thead><tr>'
