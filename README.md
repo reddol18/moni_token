@@ -763,7 +763,7 @@ terminal per project, each either a new session or `claude -c` (continue the las
     workspace file's settings. The extension reads it only when the window's workspace file is
     `~/.moni_token/workspaces/launch-*.code-workspace` (only the workspace file's own value, never user or folder
     settings), checks every entry again (folder-name rule, `cwd` = a folder of this window with that name, args exactly
-    `-n <name>` or `-c -n <name>`), and creates one terminal per entry in the editor area, named after the folder:
+    `-n <name>` or `-c -n <name>`), and creates one terminal per entry in the panel (the editor area kept only the last of several in a real run), named after the folder:
     `claude.exe` from PATH with the args as a list (no shell). An npm install (`claude.cmd`) is started through
     `powershell.exe -NoExit` like the fallback profile. A name that already has a terminal is skipped.
   - Adding projects to an open window rewrites the workspace file; the extension starts the added projects only.

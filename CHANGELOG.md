@@ -46,7 +46,7 @@
     always writes a `moniToken.launch` settings block (`version`, `terminals: [{name, cwd, args}]`); the extension
     (plain `extension.js` + `package.json` in `src/moni_token/vscode_ext/`, no dependencies) acts only in
     `~/.moni_token/workspaces/launch-*.code-workspace` windows, reads only the workspace file's value, re-checks every
-    entry, and creates editor-area terminals named after the folder: `claude.exe` from PATH with an argument list (npm
+    entry, and creates panel terminals (the editor area kept only the last of several in a real run) named after the folder: `claude.exe` from PATH with an argument list (npm
     `claude.cmd`: `powershell.exe -NoExit`), `isTransient`, skipping names that already have a terminal. Projects
     added to an open window start by themselves (configuration change). With the extension installed the launcher
     leaves out the `moni_token: open all` task; the page shows whether it is installed.

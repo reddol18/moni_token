@@ -730,7 +730,7 @@ moni-token open prompts
   - 런처는 작업 영역 파일 settings에 항상 `"moniToken.launch": {"version": 1, "terminals": [{"name", "cwd", "args"}]}`를
     씁니다. 확장은 창의 작업 영역 파일이 `~/.moni_token/workspaces/launch-*.code-workspace`일 때만 이 값을 읽고(작업 영역
     파일 자체의 값만, 사용자·폴더 설정은 안 읽음), 항목마다 다시 검사한 뒤(폴더 이름 규칙, `cwd` = 이 창의 같은 이름
-    폴더, args는 정확히 `-n <이름>` 또는 `-c -n <이름>`) 편집기 영역에 폴더 이름의 터미널을 하나씩 만듭니다. PATH의
+    폴더, args는 정확히 `-n <이름>` 또는 `-c -n <이름>`) 패널(아래쪽 터미널 영역)에 폴더 이름의 터미널을 하나씩 만듭니다(실측에서 편집기 영역에 여러 개를 열면 마지막 하나만 남았음). PATH의
     `claude.exe`를 인자 목록으로 직접 실행합니다(셸 없음). npm 설치(`claude.cmd`)면 대체 프로필처럼
     `powershell.exe -NoExit`로 띄웁니다. 같은 이름의 터미널이 이미 있으면 건너뜁니다.
   - 열린 창에 프로젝트를 추가하면 작업 영역 파일이 다시 쓰이고, 확장은 추가된 프로젝트만 띄웁니다.
