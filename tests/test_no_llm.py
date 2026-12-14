@@ -25,11 +25,12 @@ def test_no_llm_or_network_imports():
     for f in SRC.rglob("*.py"):
         for mod in _imports(ast.parse(f.read_text(encoding="utf-8"))):
             if mod == "subprocess" and f.name in ("notify.py", "statusline.py", "task.py", "uia.py", "cloud.py",
-                                                  "plugin.py", "gh_traffic.py"):
+                                                  "plugin.py", "gh_traffic.py", "launcher.py"):
                 continue  # OS notifier / the user's own previous status line / Task Scheduler / opt-in Windows UI
                 # Automation reader (ADR-0007) / opt-in AWS CLI behind an allowlist (ADR-0008) / local `uv` install
                 # and the detached map server (ADR-0009) / opt-in read-only `gh` calls behind an allowlist and
-                # Mnemento's own interpreter for the series write (ADR-0010); all pinned by tests
+                # Mnemento's own interpreter for the series write (ADR-0010) / the VS Code CLI on a workspace file
+                # the launcher wrote, argv list, no shell (ADR-0016); all pinned by tests
             if mod == "socket" and f.name == "plugin.py":
                 continue  # is our map server up on 127.0.0.1? (ADR-0009, pinned in test_plugin.py)
             if any(mod == m or mod.startswith(m + ".") for m in FORBIDDEN_MODULES):
@@ -72,7 +73,8 @@ def test_only_gh_traffic_py_may_name_the_gh_cli():
             assert "/traffic/" not in text and '"repo", "list"' not in text, f.name
         for llm_path in ("ingest_preview", "ingest_apply", "Keeper", "keeper", "record_series", "ClaudeCLIAdapter"):
             assert llm_path not in text or f.name not in ("gh_traffic.py", "mnemento_writer.py", "ghpage.py",
-                                                          "ownclones.py"), \
+                                                          "ownclones.py", "promptlog.py", "promptpage.py",
+                                                          "redact.py"), \
                 (f.name, llm_path)
     tree = ast.parse((SRC / "mnemento_writer.py").read_text(encoding="utf-8"))
     mods = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)} | \

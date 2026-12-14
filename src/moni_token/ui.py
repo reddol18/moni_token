@@ -95,6 +95,10 @@ def shell_html(current: str, base: str = "", lang: str = "ko") -> str:
         from .lgspec import any_registered   # issue #26: the LangGraph board, once a graph is registered
         if any_registered() or current == "lg":
             gh += tab("lg", "/lg", "p.nav.lg")
+        from .settings import load_prompt_log_params   # issue #23: the prompt log, only while it is on
+        if load_prompt_log_params().enabled:
+            gh += tab("prompts", "/prompts", "p.nav.prompts")
+        gh += tab("launch", "/launch", "p.nav.launch")   # issue #25: the launcher, served pages only
     toggle = "" if base else (f'<button type="button" onclick="toggleLang()" lang="{other}" '
                               f'aria-label="{escape(t("p.lang_aria", lang))}">{NATIVE[other]}</button>')
     return (f'<header class="shell"><span class="brand">moni_token</span><nav>{tab("map", base + "/", "p.nav.map")}'

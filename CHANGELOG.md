@@ -2,6 +2,36 @@
 
 ## 0.3.0 — unreleased
 
+- **Launcher** (issue https://github.com/reddol18/moni_token/issues/25, [ADR-0016](docs/adr/0016-launcher.md)): page
+  `/launch` (a tab on served pages) opens chosen projects in one VS Code window, a multi-root workspace with one `claude`
+  terminal per project (new session or `claude -c`).
+  - Root folder `[launcher] root` in config.toml, edited on the page; projects = its immediate subfolders, most recently
+    active first (from usage.db).
+  - Writes `~/.moni_token/workspaces/*.code-workspace` (folders, `folderOpen` task per project, `claude: <name>`
+    terminal profile, terminals in the editor area) and runs only the VS Code CLI on it: `Code.exe <cli.js> <file>`,
+    argument list, no shell, never `code.cmd`.
+  - Path guard: only real immediate subfolders of a local root (no `..`, other absolute paths, UNC, symlinks or
+    junctions). Token-protected POSTs with Host/Origin checks, strict field lists.
+  - Recent launches in usage.db (`launches`, kept across schema rebuilds): open, rename, delete, add projects to a
+    launch's window (the folder joins at once; its terminal is one click there, since VS Code runs `folderOpen` tasks
+    only when a window opens).
+  - `moni-token open launch`.
+- Map server: a refused POST's body is read before the 403, so Windows no longer resets the connection (the
+  occasional `ConnectionAbortedError` in the server tests).
+- **Prompt log** (issue https://github.com/reddol18/moni_token/issues/23, [ADR-0015](docs/adr/0015-prompt-log.md)),
+  off by default (`[prompt_log] enabled`). The owner's approved exception to "no message text": the prompts you typed
+  and Claude Code's own session titles (with history), compaction summaries and PR links go into
+  `~/.moni_token/promptlog.db`, append-only, secrets masked first (`redact.py`, counts kept), never assistant answers,
+  tool I/O, file contents, wrappers, hook output or subagent prompts. Backfills what is still on disk, then reads new
+  lines from `check` and the page; survives deleted JSONL files; deletion only by explicit action (tombstones).
+  - Each prompt carries tokens, list-price USD, tool calls and duration up to the next prompt (from usage.db).
+  - Page `/prompts` (tab while on): `git log`-style timeline grouped by session title, title history, compaction
+    summaries, PR links, commit days from gh-traffic, "open in VS Code"; project/date filters, SQLite FTS5 trigram
+    search; SVG charts (tokens per prompt, prompts per day, most expensive prompts); token-protected delete.
+  - CLI `moni-token prompts status|collect|list|delete|sync-mnemento|enable|disable`; `open prompts`.
+  - Optional copy into Mnemento through its deterministic series API (`cc_prompt_log`, schema proposal in
+    `docs/mnemento-schemas/`), one revertible batch per hour at most, stable ids; skipped with a status message until
+    the type is registered.
 - **LangGraph board** (issue https://github.com/reddol18/moni_token/issues/26,
   [ADR-0014](docs/adr/0014-langgraph-board.md)). Graphs stay in, and are run by, their owning projects; moni_token
   runs nothing, calls no LLM and no network.

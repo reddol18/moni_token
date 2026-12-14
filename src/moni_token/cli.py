@@ -135,8 +135,22 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--json", action="store_true", help="graph, thread, node, reason, at, resume_command")
     x.add_argument("--project", help="only graphs owned by this project folder")
     x.add_argument("--session", help="only graphs registered with this session id")
+    p = sub.add_parser("prompts", help="your own prompt log (opt-in, issue #23, ADR-0015): the prompts you typed and "
+                                       "Claude Code's session titles, compaction summaries and PR links, stored "
+                                       "locally in ~/.moni_token/promptlog.db with secrets masked")
+    p.add_argument("action", choices=["status", "collect", "list", "delete", "sync-mnemento", "enable", "disable"],
+                   help="collect reads new log lines (the scheduled `check` does it too); delete needs --yes; "
+                        "sync-mnemento copies stored entries into Mnemento now (only if its type is registered)")
+    p.add_argument("--project", help="list: only this project folder")
+    p.add_argument("--since", help="list: YYYY-MM-DD (local)")
+    p.add_argument("--until", help="list: YYYY-MM-DD (local, exclusive)")
+    p.add_argument("--search", help="list: full-text search (all words must match)")
+    p.add_argument("--limit", type=int, default=20, help="list: rows (default 20)")
+    p.add_argument("--uuid", action="append", default=[], help="delete: an entry id (repeatable)")
+    p.add_argument("--session", help="delete: every entry of this session")
+    p.add_argument("--yes", action="store_true", help="delete: really delete (else only count)")
     p = sub.add_parser("open", help="open a local page (map, usage, accuracy); starts the map server if needed")
-    p.add_argument("page", choices=["map", "usage", "accuracy", "github", "lg"])
+    p.add_argument("page", choices=["map", "usage", "accuracy", "github", "lg", "prompts", "launch"])
     p.add_argument("--port", type=int, default=4990)
     p.add_argument("--no-browser", action="store_true", help="print the URL only")
     p = sub.add_parser("setup", help="plugin setup (ADR-0009): status line in ~/.claude/settings.json, or the "
@@ -172,6 +186,8 @@ def main(argv: list[str] | None = None) -> int:
         return cloud_main(a.action, resolve_lang(a.lang))
     if a.cmd == "gh-traffic":
         return gh_traffic_main(a)
+    if a.cmd == "prompts":
+        return prompts_main(a)
     if a.cmd == "map":
         from .mapserver import serve
         serve(a.db or config.db_path(), a.projects or config.claude_projects_dir(), a.port, a.interval,
@@ -233,6 +249,11 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "check":
         t0, c0 = time.perf_counter(), time.process_time()
         collect_all(con, a.projects or config.claude_projects_dir())
+        try:   # issue #23: the prompt log (returns at once, opening nothing, while [prompt_log] is off)
+            from . import promptlog
+            promptlog.run(a.projects or config.claude_projects_dir(), con, now_ms())
+        except Exception:
+            pass
         p = load_spike_params()
         if not con.execute("SELECT 1 FROM events LIMIT 1").fetchone():
             # a schema change rebuilt the DB: recreate past events silently before looking for new ones
@@ -549,6 +570,87 @@ def gh_traffic_main(a) -> int:
               + (f"  (batch {x['batch_id']})" if x.get("batch_id") else ""))
     print(g.status_line(g.load_state()))
     return 0
+
+
+def prompts_main(a) -> int:
+    """issue #23 (ADR-0015). Status and collect print counts only; `list` prints the start of each stored prompt."""
+    from . import promptlog as pl
+    from .settings import load_prompt_log_params, set_prompt_log_enabled
+    p = load_prompt_log_params()
+    if a.action == "enable":
+        set_prompt_log_enabled(True)
+        print("prompt log: on. The scheduled `check` (and the /prompts page) now store your prompts in "
+              f"{config.promptlog_db_path()}; the first run reads every log still on disk.")
+        return 0
+    if a.action == "disable":
+        set_prompt_log_enabled(False)
+        print("prompt log: off. Nothing new is read; entries already stored are kept (delete them with "
+              "`moni-token prompts delete`).")
+        return 0
+    if not p.enabled:
+        print("prompt log is off ([prompt_log] enabled = false); nothing ran. Turn it on with "
+              "`moni-token prompts enable`.")
+        return 0
+    projects = a.projects or config.claude_projects_dir()
+    con = pl.connect()
+    try:
+        if a.action == "collect":
+            ucon = connect(a.db or config.db_path())
+            try:
+                collect_all(ucon, projects)
+                t0 = time.perf_counter()
+                s = pl.collect(con, projects, now_ms())
+                n = pl.refresh_stats(con, ucon, now_ms())
+            finally:
+                ucon.close()
+            new = ", ".join(f"{k} {v}" for k, v in sorted(s.new.items())) or "nothing new"
+            red = ", ".join(f"{k} {v}" for k, v in sorted(s.redactions.items())) or "none"
+            print(f"files {s.files_seen} (read {s.files_read}), lines {s.lines}: {new}; duplicates {s.duplicates}, "
+                  f"skipped (deleted) {s.skipped_deleted}; secrets masked: {red}; numbers refreshed {n} "
+                  f"({time.perf_counter() - t0:.1f}s)")
+            return 0
+        if a.action == "sync-mnemento":
+            r = pl.sync_mnemento(con, p, now_ms())
+            print(pl.mnemento_status_line(con))
+            return 0 if r.get("ok") else 1
+        if a.action == "status":
+            c = pl.counts(con)
+            print(f"prompt log: on, {config.promptlog_db_path()}")
+            print(f"  {c['total']} entries in {c['sessions']} sessions: "
+                  + ", ".join(f"{k} {c['kinds'].get(k, 0)}" for k in pl.KINDS))
+            print("  secrets masked: " + (", ".join(f"{k} {v}" for k, v in sorted(c["redactions"].items())) or "none"))
+            print(f"  deleted by you: {c['deleted']}, copied to Mnemento: {c['synced']}")
+            print("  " + pl.mnemento_status_line(con))
+            return 0
+        if a.action == "delete":
+            keys = list(a.uuid)
+            if not keys and not a.session:
+                print("give --uuid ID (repeatable) or --session ID")
+                return 2
+            if a.session:
+                keys += [u for (u,) in con.execute("SELECT uuid FROM entries WHERE session_id = ?", (a.session,))]
+            have = [u for u in dict.fromkeys(keys) if con.execute("SELECT 1 FROM entries WHERE uuid = ?", (u,)).fetchone()]
+            if not a.yes:
+                print(f"{len(have)} entries would be deleted; add --yes to delete them")
+                return 0
+            n = pl.delete(con, uuids=have, now_ms=now_ms())
+            synced = con.execute(f"SELECT COUNT(*) FROM mnemento_sync WHERE uuid IN ({','.join('?' * len(have))})",
+                                 have).fetchone()[0] if have else 0
+            print(f"deleted {n} entries" + (f" ({synced} were copied to Mnemento earlier; that copy is kept - revert "
+                                            "its batch in Mnemento to remove it)" if synced else ""))
+            return 0
+        # list
+        cond, args = pl.where(con, a.project, day_ms(a.since) if a.since else None,
+                              day_ms(a.until) if a.until else None, a.search)
+        for r in reversed(pl.rows(con, cond, args, max(1, min(a.limit, 1000)))):
+            line = next((x for x in r["text"].splitlines() if x.strip()), "")[:80]
+            nums = f"{r['tokens'] or 0:>10,} tok {r['tools'] or 0:>3} tools" if r["kind"] == "prompt" else " " * 25
+            _out(f"{fmt(r['ts_ms'])}  {r['uuid'][:8]}  {(r['project'] or r['project_dir'])[:16]:<16} {nums}  "
+                 + ("[compact] " if r["kind"] == "compact_summary" else "") + line)
+        print(f"({pl.total(con, cond, args)} matching)")
+        return 0
+    finally:
+        con.close()
 
 
 def print_analysis(an, lang: str = "ko") -> None:

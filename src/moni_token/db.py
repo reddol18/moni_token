@@ -207,6 +207,18 @@ CREATE TABLE IF NOT EXISTS own_clone_files (
 CREATE TABLE IF NOT EXISTS own_clone_seen (
     id TEXT PRIMARY KEY
 );
+-- issue #25 (ADR-0016): the launcher page's recent launches. Folder names under the root and new/continue per
+-- project; no message text
+CREATE TABLE IF NOT EXISTS launches (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,          -- the workspace file's name (sanitized); the owner may rename the entry's label
+    label TEXT NOT NULL,
+    root TEXT NOT NULL,          -- the launcher root when the entry was made
+    projects_json TEXT NOT NULL, -- [{"name": folder under root, "mode": "new" | "continue"}]
+    workspace TEXT NOT NULL,     -- path of the .code-workspace file
+    created_ms INTEGER NOT NULL,
+    last_ms INTEGER NOT NULL     -- last opened or changed
+);
 """
 
 
@@ -220,7 +232,8 @@ PRESERVE = {"calib_manual": "1=1", "limit_obs": "source IN ('usage', 'manual')",
             "own_clones": "1=1", "own_clone_files": "1=1", "own_clone_seen": "1=1",
             # issue #21: GitHub keeps only what `since` reaches; the local session hashes outlive the deleted logs
             "gh_commits": "1=1", "gh_commit_fetch": "1=1", "cc_local_sessions": "1=1",
-            "gh_repo_meta": "1=1"}   # ADR-0013: cheap to refetch, kept so the page keeps its badges meanwhile
+            "gh_repo_meta": "1=1",   # ADR-0013: cheap to refetch, kept so the page keeps its badges meanwhile
+            "launches": "1=1"}   # issue #25: the owner's launch history cannot be rebuilt from the logs
 # (table, [(column, type)]) added after the table first shipped: an existing DB gets them by ALTER TABLE in `connect`
 ADDED_COLUMNS = [("gh_repo_meta", [("created_on", "TEXT")])]   # issue #22
 

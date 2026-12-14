@@ -363,7 +363,8 @@ def test_the_proposed_schemas_are_valid_series_types(tmp_path):
     out = _mnemento("import sys, json; from mnemento import Ledger; l = Ledger.open(':memory:');"
                     "s = l.schemas.load_dir(sys.argv[1]); print(json.dumps({x.name: [x.kind, list(x.series_key), "
                     "x.time_field, x.granularity, list(x.measures)] for x in s}))", SCHEMAS)
-    assert json.loads(out) == {
+    out = {k: v for k, v in json.loads(out).items() if k in g.TYPES}   # cc_prompt_log: test_prompt_log.py
+    assert out == {
         "gh_repo_path": ["series", ["repo", "path"], "snapshot_on", "day", ["count_14d", "uniques_14d"]],
         "gh_repo_referrer": ["series", ["repo", "referrer"], "snapshot_on", "day", ["count_14d", "uniques_14d"]],
         "gh_repo_stats": ["series", ["repo"], "snapshot_on", "day", ["stars", "forks", "watchers", "open_issues"]],

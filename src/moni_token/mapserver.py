@@ -26,7 +26,13 @@ from .ui import fill, head, shell_html
 HOST = "127.0.0.1"
 RECORD_S = 20
 MAX_BODY = 4096
-POST_PATHS = ("/api/cloud/check", "/api/cloud/settings", "/api/gh/check", "/api/gh/settings")
+POST_PATHS = ("/api/cloud/check", "/api/cloud/settings", "/api/gh/check", "/api/gh/settings", "/api/prompts/delete",
+              "/api/launch/root", "/api/launch/open", "/api/launch/reopen", "/api/launch/add", "/api/launch/rename",
+              "/api/launch/delete")
+# issue #25 (ADR-0016): exactly these keys per launcher action; anything else is refused before any work
+LAUNCH_FIELDS = {"/api/launch/root": ({"root"}, set()), "/api/launch/open": ({"projects"}, {"label"}),
+                 "/api/launch/reopen": ({"id"}, set()), "/api/launch/add": ({"id", "projects"}, set()),
+                 "/api/launch/rename": ({"id", "label"}, set()), "/api/launch/delete": ({"id"}, set())}
 
 
 def page(lang: str = "ko") -> str:
@@ -59,6 +65,19 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
         def _json(self, code: int, obj: dict) -> None:
             self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
+        def _drain(self) -> None:
+            """Read a refused request's small body (capped) before answering: closing a socket with unread data makes
+            Windows reset the connection, and the client then sees ConnectionAbortedError instead of the 403."""
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return
+            if 0 < n <= MAX_BODY:
+                try:
+                    self.rfile.read(n)
+                except OSError:
+                    pass
+
         def _post_allowed(self) -> str | None:
             """None if the request may change settings, else the reason it may not."""
             port = self.server.server_address[1]
@@ -82,6 +101,7 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
                 return self._send(404, b"not found", "text/plain")
             why = self._post_allowed()
             if why:
+                self._drain()
                 return self._json(403, dict(error=why))
             try:
                 n = int(self.headers.get("Content-Length") or 0)
@@ -95,6 +115,10 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
                 return self._json(400, dict(error="json"))
             if u.path.startswith("/api/gh/"):
                 return self._gh_post(u.path, body)
+            if u.path == "/api/prompts/delete":
+                return self._prompts_delete(body)
+            if u.path.startswith("/api/launch/"):
+                return self._launch_post(u.path, body)
             vals, bad = validate_cloud_fields(body)
             if u.path == "/api/cloud/check" and "enabled" in vals:
                 bad.append("enabled")
@@ -132,6 +156,68 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
             except (ValueError, OSError):
                 return self._json(500, dict(error="config", view=g.view(p, True, token)))
             return self._json(200, dict(view=g.view(load_gh_traffic_params(), True, token)))
+
+        def _prompts_delete(self, body) -> None:
+            """issue #23 (ADR-0015): delete one prompt log entry (`uuid`) or a whole session (`session`). The only
+            way the page changes the log; a tombstone keeps a re-read from bringing the rows back."""
+            from . import promptlog
+            from .settings import load_prompt_log_params
+            if not load_prompt_log_params().enabled:
+                return self._json(409, dict(error="disabled"))
+            ok = (isinstance(body, dict) and len(body) == 1 and next(iter(body)) in ("uuid", "session")
+                  and isinstance(next(iter(body.values())), str) and 0 < len(next(iter(body.values()))) <= 300)
+            if not ok:
+                return self._json(400, dict(error="fields"))
+            pcon = promptlog.connect()
+            try:
+                n = promptlog.delete(pcon, uuids=[body["uuid"]] if "uuid" in body else (), session=body.get("session"),
+                                     now_ms=int(time.time() * 1000))
+            finally:
+                pcon.close()
+            return self._json(200 if n else 404, dict(deleted=n))
+
+        def _launch_post(self, path: str, body) -> None:
+            """issue #25 (ADR-0016): the launcher. The only page action that starts a process, and that process is
+            always the VS Code CLI on a workspace file this server wrote (launcher.open_workspace)."""
+            from . import launcher as ln
+            from .settings import load_launcher_params, set_launcher_root
+            need, opt = LAUNCH_FIELDS[path]
+            if not isinstance(body, dict) or not need <= set(body) or set(body) - need - opt:
+                return self._json(400, dict(error="fields"))
+            if path == "/api/launch/root":
+                try:
+                    r = ln.check_root(body["root"])
+                except ln.LaunchError as e:
+                    return self._json(400, dict(error=e.code))
+                try:
+                    set_launcher_root(str(r).replace("\\", "/"))
+                except (ValueError, OSError):
+                    return self._json(500, dict(error="config"))
+                return self._json(200, dict(root=str(r).replace("\\", "/")))
+            root = load_launcher_params().root
+            con = connect(db)
+            try:
+                now = int(time.time() * 1000)
+                if path == "/api/launch/open":
+                    res = ln.launch(con, root, body["projects"], body.get("label"), now)
+                elif path == "/api/launch/reopen":
+                    res = ln.reopen(con, root, body["id"], now)
+                elif path == "/api/launch/add":
+                    res = ln.add(con, root, body["id"], body["projects"], now)
+                elif path == "/api/launch/rename":
+                    ln.rename(con, body["id"], body["label"])
+                    res = dict(id=body["id"])
+                else:
+                    ln.delete(con, body["id"])
+                    res = dict(id=body["id"])
+            except ln.LaunchError as e:
+                code = {"not_found": 404, "code_missing": 503, "code_failed": 502, "code_timeout": 504,
+                        "root_changed": 409, "no_root": 409, "nothing_new": 409}.get(e.code, 400)
+                return self._json(code, dict(error=e.code))
+            finally:
+                con.close()
+            res.pop("argv", None)
+            return self._json(200, res)
 
         def _send(self, code: int, body: bytes, ctype: str) -> None:
             self.send_response(code)
@@ -196,6 +282,36 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
                                      (q.get("vis") or ["all"])[0], (q.get("sort") or ["views"])[0],
                                      (q.get("created") or ["all"])[0], (q.get("since") or [""])[0])   # issue #22
                 return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+            if u.path == "/prompts":   # issue #23 (ADR-0015): the prompt log; an "off" note while disabled
+                from . import promptlog, promptpage
+                from .settings import load_prompt_log_params
+                one = lambda k: (q.get(k) or [""])[0]
+                o = promptpage.opts(one("project"), one("from"), one("to"), one("q"), one("offset"))
+                if not load_prompt_log_params().enabled:   # nothing is opened or created while off
+                    html = promptpage.render(promptpage.off(), lg, o)
+                    return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+                ucon, pcon = connect(db), promptlog.connect()
+                try:
+                    now = int(time.time() * 1000)
+                    try:   # incremental: only lines written since the last read
+                        promptlog.collect(pcon, projects, now)
+                        promptlog.refresh_stats(pcon, ucon, now)
+                    except Exception:   # a locked DB or log must not hide what is stored
+                        pass
+                    html = promptpage.render(promptpage.build(pcon, ucon, o), lg, o, token)
+                finally:
+                    pcon.close()
+                    ucon.close()
+                return self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+            if u.path == "/launch":   # issue #25 (ADR-0016): the launcher; actions are token-protected POSTs
+                from . import launchpage
+                from .settings import load_launcher_params
+                con = connect(db)
+                try:
+                    d = launchpage.build(load_launcher_params().root, con, int(time.time() * 1000))
+                finally:
+                    con.close()
+                return self._send(200, launchpage.render(d, lg, token).encode("utf-8"), "text/html; charset=utf-8")
             if u.path in ("/lg", "/lg/graph", "/lg/pending"):   # issue #26 (ADR-0014): read-only, board channel only
                 from . import lgpage
                 one = lambda k: (q.get(k) or [""])[0][:300]

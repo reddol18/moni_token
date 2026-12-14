@@ -36,6 +36,17 @@ Example config.toml:
     gh_path = ""                # optional: full path to gh.exe; else PATH, then the usual install folder
     max_repos = 50              # at most this many repos per run (5 read calls each)
     include_private = false     # also your private repos (ADR-0013); they stay local like everything else
+
+    [prompt_log]                # your own prompts and Claude Code's titles/summaries (issue #23, ADR-0015); off by default
+    enabled = false
+    mnemento = true             # also copy into Mnemento when it is set up and the type is registered
+    mnemento_db = ""            # else [gh_traffic] mnemento_db, else MNEMENTO_DB
+    mnemento_dir = ""           # else [gh_traffic] mnemento_dir
+    mnemento_python = ""
+    mnemento_every_min = 60     # at most one Mnemento batch per this many minutes
+
+    [launcher]                  # the launcher page (issue #25, ADR-0016); written by the page
+    root = "E:/claude-dev/base" # its immediate subfolders are the projects it offers
 """
 import json
 import re
@@ -235,6 +246,101 @@ def load_gh_traffic_params(path=None) -> GhTrafficParams:
 def set_gh_traffic_enabled(on: bool, path=None) -> Path:
     """The dashboard's and the CLI's on/off for [gh_traffic] (issue #20). Only the `enabled` line of that table is
     written (added when missing); every other line, the table's other keys and all comments stay as they are."""
+    return _set_enabled("gh_traffic", on, path, "GitHub traffic (issue #19, ADR-0010); switched by the dashboard")
+
+
+@dataclass(frozen=True)
+class PromptLogParams:
+    """[prompt_log] in config.toml (issue #23, ADR-0015). Off by default; while off nothing is read or stored.
+    The Mnemento copy is made only when a Mnemento DB and interpreter are found (these keys, else [gh_traffic]'s,
+    else the MNEMENTO_DB environment variable) and its record type is registered."""
+    enabled: bool = False
+    mnemento: bool = True             # also copy stored entries into Mnemento when it is set up
+    mnemento_db: str = ""
+    mnemento_dir: str = ""
+    mnemento_python: str = ""
+    mnemento_every_min: int = 60      # at most one Mnemento batch per this many minutes (from `check`)
+
+
+def load_prompt_log_params(path=None) -> PromptLogParams:
+    p = path or (config.data_dir() / "config.toml")
+    try:
+        doc = tomllib.loads(p.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        doc = {}
+    raw = doc.get("prompt_log", {})
+    gh = doc.get("gh_traffic", {})
+    raw = raw if isinstance(raw, dict) else {}
+    gh = gh if isinstance(gh, dict) else {}
+    s = lambda k: (raw.get(k) if isinstance(raw.get(k), str) and raw.get(k).strip() else
+                   gh.get(k) if isinstance(gh.get(k), str) else "").strip()
+    return PromptLogParams(enabled=raw.get("enabled") is True, mnemento=raw.get("mnemento") is not False,
+                           mnemento_db=s("mnemento_db"), mnemento_dir=s("mnemento_dir"),
+                           mnemento_python=s("mnemento_python"),
+                           mnemento_every_min=_int(raw.get("mnemento_every_min"), 60, 0, 10_080))
+
+
+def set_prompt_log_enabled(on: bool, path=None) -> Path:
+    """`moni-token prompts enable|disable`: only the `enabled` line of [prompt_log] is written."""
+    return _set_enabled("prompt_log", on, path, "prompt log (issue #23, ADR-0015); off by default")
+
+
+@dataclass(frozen=True)
+class LauncherParams:
+    """[launcher] in config.toml (issue #25, ADR-0016). `root` holds the project folders the launcher page offers;
+    empty until the owner sets it on the page."""
+    root: str = ""
+
+
+def load_launcher_params(path=None) -> LauncherParams:
+    p = path or (config.data_dir() / "config.toml")
+    try:
+        raw = tomllib.loads(p.read_text(encoding="utf-8")).get("launcher", {})
+    except (OSError, tomllib.TOMLDecodeError):
+        raw = {}
+    raw = raw if isinstance(raw, dict) else {}
+    return LauncherParams(root=raw["root"].strip() if isinstance(raw.get("root"), str) else "")
+
+
+def set_launcher_root(root: str, path=None) -> Path:
+    """The launcher page's root folder (issue #25). Only the `root` line of [launcher] is written (added when
+    missing); every other line stays as it is. The caller validates the folder (launcher.check_root)."""
+    if not isinstance(root, str) or any(c in root for c in "\r\n\0"):
+        raise ValueError("root must be a one-line string")
+    path = path or (config.data_dir() / "config.toml")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = ""
+    lines = text.splitlines()
+    val = _toml_str(root)
+    head = re.compile(r"^\s*\[\s*launcher\s*\]")
+    i = next((n for n, ln in enumerate(lines) if head.match(ln)), None)
+    if i is None:
+        lines += ([""] if lines and lines[-1].strip() else []) + [
+            "[launcher]   # launcher page (issue #25, ADR-0016); written by the page", f"root = {val}"]
+    else:
+        j = next((n for n in range(i + 1, len(lines)) if lines[n].lstrip().startswith("[")), len(lines))
+        k = next((n for n in range(i + 1, j) if re.match(r"^\s*root\s*=", lines[n])), None)
+        if k is None:
+            lines.insert(i + 1, f"root = {val}")
+        else:
+            lines[k] = f"root = {val}"
+    out = "\n".join(lines) + "\n"
+    before = tomllib.loads(text) if text else {}
+    after = tomllib.loads(out)                            # never write a file we could not read back
+    before.setdefault("launcher", {})["root"] = root
+    if after != before:
+        raise ValueError("config round-trip mismatch")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".toml.tmp")
+    tmp.write_text(out, encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def _set_enabled(table: str, on: bool, path, comment: str) -> Path:
+    """Write only the `enabled` line of `[table]` (added when missing); every other line stays as it is."""
     if not isinstance(on, bool):
         raise ValueError("enabled must be a boolean")
     path = path or (config.data_dir() / "config.toml")
@@ -244,25 +350,24 @@ def set_gh_traffic_enabled(on: bool, path=None) -> Path:
         text = ""
     lines = text.splitlines()
     val = "true" if on else "false"
-    head = re.compile(r"^\s*\[\s*gh_traffic\s*\]")
+    head = re.compile(r"^\s*\[\s*" + re.escape(table) + r"\s*\]")
     i = next((n for n, ln in enumerate(lines) if head.match(ln)), None)
     if i is None:
-        lines += ([""] if lines and lines[-1].strip() else []) + [
-            "[gh_traffic]   # GitHub traffic (issue #19, ADR-0010); switched by the dashboard", f"enabled = {val}"]
+        lines += ([""] if lines and lines[-1].strip() else []) + [f"[{table}]   # {comment}", f"enabled = {val}"]
     else:
         j = next((n for n in range(i + 1, len(lines)) if lines[n].lstrip().startswith("[")), len(lines))
         key = re.compile(r"^(\s*enabled\s*=\s*)(true|false)(\s*(?:#.*)?)$")
         k = next((n for n in range(i + 1, j) if key.match(lines[n])), None)
         if k is None:
             if any(re.match(r"^\s*enabled\s*=", lines[n]) for n in range(i + 1, j)):
-                raise ValueError("[gh_traffic] enabled has a value this cannot rewrite")
+                raise ValueError(f"[{table}] enabled has a value this cannot rewrite")
             lines.insert(i + 1, f"enabled = {val}")
         else:
             lines[k] = key.sub(lambda m: m.group(1) + val + m.group(3), lines[k])
     out = "\n".join(lines) + "\n"
     before = tomllib.loads(text) if text else {}
     after = tomllib.loads(out)                            # never write a file we could not read back
-    before.setdefault("gh_traffic", {})["enabled"] = on
+    before.setdefault(table, {})["enabled"] = on
     if after != before:
         raise ValueError("config round-trip mismatch")
     path.parent.mkdir(parents=True, exist_ok=True)

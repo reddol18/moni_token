@@ -105,6 +105,7 @@ The core reads local logs only. The add-ons below run only when you turn them on
 |---|---|---|
 | [AWS cost](#optional-aws-cost-in-the-status-line) | status line, a card on the usage page | Month-to-date estimated charges and the forecast. Uses only three free AWS CLI calls; paid APIs are refused in code |
 | [GitHub traffic](#optional-github-traffic) | a separate `/github` page | Daily views and clones, top referrers and paths, stars and forks of your public repos (private ones optional), stored once a day in Mnemento so the history outlives GitHub's 14-day window |
+| [Prompt log](#optional-prompt-log) | a separate `/prompts` page, `prompts` CLI | Your own prompts and Claude Code's session titles, compaction summaries and PR links, stored locally (append-only, secrets masked) with tokens and tool calls up to the next prompt; search, filters, charts |
 | [LangGraph board](#optional-langgraph-board) | `/lg` pages, `lg pending` CLI | Weekly status table, global graph and pending list for LangGraph graphs your own projects run. Reads only an agreed `board` channel from their SQLite checkpoints, read-only; never runs a graph. Shown once a graph is registered |
 
 ## How it differs from existing tools
@@ -659,6 +660,89 @@ resume command.
   `-wal` file exists), and in it only the `board` channel; objects in your state are never rebuilt and pickle blobs are
   never loaded. Only node, status, time and a short reason reach a page. Tested with langgraph 1.3.3 and
   langgraph-checkpoint-sqlite 3.2.0. Without the `langgraph` extra the page shows the schedule and says so.
+
+## Optional: prompt log
+
+A `git log` for your own Claude Code prompts (issue https://github.com/reddol18/moni_token/issues/23,
+[ADR-0015](docs/adr/0015-prompt-log.md)). **Off by default.** It is the one place moni_token stores message text, and
+only text you typed or Claude Code itself already wrote about a session. No token is spent: no LLM, no network.
+
+- **What is kept**: the prompts you typed (`origin.kind = human` in the main session file; typed, queued or an accepted
+  suggestion), slash commands you typed (only the command and its arguments, e.g. `/loop 30m check`), each session's
+  titles (Claude Code's `ai-title` and your `custom-title`; every distinct title once, so the history stays),
+  compaction summaries (`isCompactSummary`) and PR links (`pr-link`). Long pastes are kept whole. Each session has one
+  project name: the folder it started in.
+- **What is never kept**: assistant answers, tool inputs and results, file contents, system reminders, hook output,
+  slash-command output and the skill text Claude Code injects for a command, `!` shell input and output, task
+  notifications, messages from other
+  sessions, and anything a subagent was told (those prompts were written by Claude, not by you).
+- **Secrets are masked before storing** with fixed patterns (Anthropic/OpenAI/AWS/GitHub/GitLab/Slack/Google/Hugging
+  Face/RunPod/npm keys, JWTs, bearer tokens, passwords in URLs, private key blocks, `password=`-style assignments). The
+  number masked per entry is kept and shown.
+- **Where**: `~/.moni_token/promptlog.db`, a SQLite file of its own. Append-only (a trigger refuses updates), no
+  duplicates on re-read, and the rows outlive the JSONL files Claude Code deletes. On the first run everything still
+  on disk is read; after that only new lines, from the scheduled `check` and when the page opens.
+- **Numbers**: each prompt carries moni_token's own count up to the next prompt of the session: tokens, list-price
+  USD, tool calls and duration (subagent calls included).
+- **Page** `/prompts` (a tab while it is on): one row per prompt, grouped under the session title with its history,
+  compaction summaries and PR links folded in, commit days gh-traffic already stored, an "open in VS Code" link per
+  session; filters by project and dates and a local full-text search (SQLite FTS5, trigram, so Korean works too);
+  charts of tokens per prompt, prompts per day and the most expensive prompts.
+- **Deleting** happens only when you ask: the page's delete buttons (a POST with the page's token) or
+  `moni-token prompts delete --uuid ID | --session ID --yes`. A tombstone with the key only keeps the entry from coming
+  back on the next read.
+- **Mnemento copy (optional)**: when a Mnemento DB is configured (`[prompt_log]` keys, else `[gh_traffic]`'s, else
+  `MNEMENTO_DB`) and the record type [`cc_prompt_log`](docs/mnemento-schemas/cc_prompt_log.json) is registered there,
+  stored entries are also copied through Mnemento's deterministic series API, at most one revertible batch per hour,
+  each entry once (stable ids). The local file stays the source of truth; a missing or failing Mnemento never blocks
+  it. Until the type is registered the copy is skipped with a status message.
+
+```toml
+[prompt_log]
+enabled = true
+# mnemento = true            # copy into Mnemento when it is set up (default true)
+# mnemento_every_min = 60
+```
+
+```powershell
+moni-token prompts enable          # or the lines above
+moni-token prompts collect         # read now (the scheduled check does it every 2 minutes)
+moni-token prompts status          # counts per kind, masked secrets, Mnemento status
+moni-token prompts list --search "flaky test" --project moni_token --since 2026-12-01
+moni-token prompts delete --session <id> --yes
+moni-token open prompts
+```
+
+## Launcher: several projects in one VS Code window
+
+Page `/launch` (issue https://github.com/reddol18/moni_token/issues/25, [ADR-0016](docs/adr/0016-launcher.md)): pick
+projects and open them in **one** VS Code window, all of them in the Explorer (a multi-root workspace) and one `claude`
+terminal per project, each either a new session or `claude -c` (continue the last one in that folder).
+
+- **Root folder**: typed on the page, saved as `[launcher] root` in `~/.moni_token/config.toml`. Its immediate
+  subfolders are the projects, most recently active first (last call and tokens in the last 7 days, from moni_token's
+  own data). Local folders only: no network (UNC) path, no symlink or junction, nothing outside the root.
+- **What it writes**: `~/.moni_token/workspaces/launch-<time>.code-workspace` with the folders, one task per project
+  (`claude` or `claude -c`, `cwd` = the folder, `runOptions.runOn: "folderOpen"`, its own terminal), one terminal profile
+  `claude: <name>` per project as a manual fallback, and `terminal.integrated.defaultLocation: "editor"`.
+- **What it runs**: only the VS Code CLI on that file. On Windows `code` is `bin\code.cmd`, a batch file; moni_token never
+  runs it (a `.cmd` always goes through `cmd.exe`). It runs the pair `code.cmd` runs: `Code.exe <cli.js> <workspace file>`
+  with `ELECTRON_RUN_AS_NODE=1`, as an argument list, no shell, found on PATH or in the default install folders.
+- **First time in VS Code**: trust the root folder if it asks (tasks run only in trusted workspaces), and answer
+  **Allow** when VS Code asks whether to allow automatic tasks in this folder. That sets `task.allowAutomaticTasks` to
+  `on` in your user settings (it cannot be set from a workspace file); `Tasks: Manage Automatic Tasks` changes it later.
+- **Recent launches**: kept in `usage.db`; open (re-creates the workspace and starts the terminals again), rename,
+  delete (the entry only; the workspace file stays), and **add checked**: adds the projects checked above to that
+  launch. The folder joins the open window's Explorer at once (VS Code reloads the workspace file), but VS Code starts
+  `folderOpen` tasks only when a window opens, so in a window that is already open start it yourself with one click:
+  `Ctrl+Shift+P` → `Tasks: Run Task` → `claude: <name>`, or the terminal `+` menu → `claude: <name>`. A window that was
+  closed opens with every terminal.
+- VS Code also runs the tasks when it restores the window after a restart; `claude -c` then continues where you were.
+
+```powershell
+moni-token open launch
+```
+
 ## Try it without your own data
 
 ```powershell

@@ -104,6 +104,7 @@ moni_token은 Claude Code의 로컬 로그를 읽어서 이 질문에 답합니�
 |---|---|---|
 | [AWS 비용](#선택-상태줄에-aws-비용) | 상태줄, 사용량 페이지 카드 | 이번 달 누적 예상 비용과 예측치. 무료 AWS CLI 호출 3종만 사용하고 유료 API는 코드에서 막음 |
 | [GitHub 트래픽](#선택-github-트래픽) | 별도 `/github` 페이지 | 공개 저장소(비공개는 선택)의 일별 조회·클론, 상위 유입 경로·페이지, 스타·포크를 하루 한 번 Mnemento에 쌓아, GitHub의 14일 보관 기간이 지나도 추이를 볼 수 있음 |
+| [프롬프트 기록](#선택-프롬프트-기록) | 별도 `/prompts` 페이지, `prompts` CLI | 내 프롬프트와 Claude Code의 세션 제목·압축 요약·PR 링크를 로컬에 저장(덧붙이기만, 비밀값 가림)하고 다음 프롬프트까지의 토큰·도구 호출을 붙여 검색·필터·차트로 보여 줌 |
 | [LangGraph 상황판](#선택-langgraph-상황판) | `/lg` 페이지, `lg pending` CLI | 각 프로젝트가 직접 실행하는 LangGraph 그래프의 주간 표·전체 그래프·대기 목록. SQLite 체크포인트에서 합의된 `board` 채널만 읽기 전용으로 읽고, 그래프를 실행하지 않음. 그래프를 등록하면 보임 |
 
 ## 기존 도구와의 차이
@@ -637,6 +638,81 @@ GitHub의 클론 수에는 내가 한 클론도 들어 있습니다. 트래픽 A
   `immutable=1`), 그 안의 `board` 채널만 꺼냅니다. 상태 속 객체는 다시 만들지 않고 pickle 블롭은 읽지 않습니다.
   페이지에는 노드·상태·시각·짧은 사유만 나옵니다. langgraph 1.3.3, langgraph-checkpoint-sqlite 3.2.0으로 시험.
   `langgraph` 추가 기능이 없으면 페이지가 그 사실과 일정만 보여 줍니다.
+
+## 선택: 프롬프트 기록
+
+내가 Claude Code에 쓴 프롬프트의 `git log`입니다(이슈 https://github.com/reddol18/moni_token/issues/23,
+[ADR-0015](docs/adr/0015-prompt-log.md)). **기본은 꺼짐.** moni_token이 메시지 본문을 저장하는 유일한 곳이며,
+내가 직접 입력한 글과 Claude Code가 세션에 대해 스스로 이미 써 둔 글만 저장합니다. 토큰을 쓰지 않습니다(LLM·네트워크 없음).
+
+- **저장하는 것**: 내가 입력한 프롬프트(메인 세션 파일에서 `origin.kind = human`인 줄. 직접 입력·대기열·제안 수락),
+  내가 친 슬래시 명령(명령 이름과 인자만, 예: `/loop 30m 대기 처리`),
+  세션 제목(Claude Code의 `ai-title`과 내가 붙인 `custom-title`. 서로 다른 제목마다 한 번씩 남겨 이력이 유지됨),
+  압축 요약(`isCompactSummary`), PR 링크(`pr-link`). 길게 붙여 넣은 내용도 자르지 않습니다. 프로젝트 이름은 세션마다
+  하나(세션을 시작한 폴더)입니다.
+- **절대 저장하지 않는 것**: Claude의 답변, 도구 입력·결과, 파일 내용, system reminder, 훅 출력, 슬래시 명령의 출력과
+  명령 때문에 Claude Code가 넣은 스킬 본문, `!` 셸 입력·출력, 작업 알림, 다른 세션이 보낸 메시지, 서브에이전트가 받은 지시(Claude가 쓴 것이라 내 프롬프트가 아님).
+- **저장 전에 비밀값을 가립니다**: 정해진 패턴(Anthropic/OpenAI/AWS/GitHub/GitLab/Slack/Google/Hugging Face/RunPod/npm
+  키, JWT, bearer 토큰, URL 안의 비밀번호, 개인키 블록, `password=` 같은 대입). 항목마다 가린 개수를 남기고 보여 줍니다.
+- **위치**: 별도 SQLite 파일 `~/.moni_token/promptlog.db`. 덧붙이기만 하고(트리거가 수정을 거부), 다시 읽어도 중복이
+  생기지 않으며, Claude Code가 JSONL을 지워도 남습니다. 처음 켜면 디스크에 남은 로그를 모두 읽고, 그다음부터는 새 줄만
+  읽습니다(예약 작업 `check`, 그리고 페이지를 열 때).
+- **숫자**: 프롬프트마다 같은 세션의 다음 프롬프트까지 moni_token이 센 토큰·정가 USD·도구 호출·걸린 시간(서브에이전트 포함).
+- **페이지** `/prompts`(켜져 있을 때 탭이 생김): 프롬프트 한 줄씩, 세션 제목(이력 포함) 아래에 묶고, 압축 요약·PR 링크,
+  gh-traffic이 이미 저장한 커밋 날짜, 세션별 "VS Code에서 열기" 링크를 함께 보여 줍니다. 프로젝트·기간 필터와 로컬 전문
+  검색(SQLite FTS5 trigram, 한국어도 부분 검색), 프롬프트별 토큰·하루 프롬프트 수·가장 비싼 프롬프트 차트.
+- **삭제**는 직접 요청할 때만: 페이지의 삭제 버튼(페이지 토큰을 붙인 POST) 또는
+  `moni-token prompts delete --uuid ID | --session ID --yes`. 키만 담은 묘비가 남아 다음에 다시 읽어도 되살아나지 않습니다.
+- **Mnemento 사본(선택)**: Mnemento DB가 설정되어 있고(`[prompt_log]` 값, 없으면 `[gh_traffic]` 값, 없으면 `MNEMENTO_DB`)
+  기록 형식 [`cc_prompt_log`](docs/mnemento-schemas/cc_prompt_log.json)이 등록되어 있으면, 저장한 항목을 Mnemento의
+  결정론적 series API로 한 시간에 최대 한 배치(되돌리기 가능), 항목마다 한 번(고정 id) 복사합니다. 원본은 로컬 파일이며,
+  Mnemento가 없거나 실패해도 로컬 저장은 막히지 않습니다. 형식이 등록되기 전에는 상태 메시지를 남기고 건너뜁니다.
+
+```toml
+[prompt_log]
+enabled = true
+# mnemento = true            # Mnemento가 설정되어 있으면 복사(기본 true)
+# mnemento_every_min = 60
+```
+
+```powershell
+moni-token prompts enable          # 또는 위 설정
+moni-token prompts collect         # 지금 읽기 (예약 작업 check가 2분마다 함)
+moni-token prompts status          # 종류별 개수, 가린 비밀값, Mnemento 상태
+moni-token prompts list --search "flaky test" --project moni_token --since 2026-12-01
+moni-token prompts delete --session <id> --yes
+moni-token open prompts
+```
+
+## 런처: 여러 프로젝트를 VS Code 창 하나로
+
+페이지 `/launch`(이슈 https://github.com/reddol18/moni_token/issues/25, [ADR-0016](docs/adr/0016-launcher.md)): 프로젝트를
+골라 VS Code 창 **하나**로 엽니다. 탐색기에 모두 보이고(다중 루트 작업 영역), 프로젝트마다 `claude` 터미널이 하나씩
+뜹니다. 프로젝트별로 새 세션 또는 `claude -c`(그 폴더의 마지막 세션 이어서)를 고릅니다.
+
+- **루트 폴더**: 페이지에서 입력하면 `~/.moni_token/config.toml`의 `[launcher] root`에 저장됩니다. 바로 아래 하위 폴더가
+  프로젝트이고, 최근 활동 순(마지막 호출, 최근 7일 토큰 — moni_token이 이미 가진 데이터)으로 보입니다. 로컬 폴더만:
+  네트워크(UNC) 경로, 심볼릭 링크·정션, 루트 밖 경로는 받지 않습니다.
+- **쓰는 것**: `~/.moni_token/workspaces/launch-<시각>.code-workspace`. 폴더 목록, 프로젝트마다 작업(task) 하나
+  (`claude` 또는 `claude -c`, `cwd` = 그 폴더, `runOptions.runOn: "folderOpen"`, 전용 터미널), 직접 여는 용도의 터미널
+  프로필 `claude: <이름>`, `terminal.integrated.defaultLocation: "editor"`.
+- **실행하는 것**: 그 파일을 여는 VS Code CLI 하나뿐. Windows의 `code`는 배치 파일 `bin\code.cmd`라서 실행하지 않습니다
+  (`.cmd`는 항상 `cmd.exe`를 거침). 대신 `code.cmd`가 실행하는 짝 그대로 `Code.exe <cli.js> <작업 영역 파일>`을
+  `ELECTRON_RUN_AS_NODE=1`로, 인자 목록으로, 셸 없이 실행합니다. PATH 또는 기본 설치 폴더에서 찾습니다.
+- **VS Code에서 처음 한 번**: 물으면 루트 폴더를 신뢰하고(작업은 신뢰한 작업 영역에서만 실행), 자동 작업을 허용할지
+  물으면 **허용(Allow)**을 고르세요. 사용자 설정의 `task.allowAutomaticTasks`가 `on`이 됩니다(작업 영역 파일로는 못
+  바꾸는 설정). 나중에 `Tasks: Manage Automatic Tasks`로 바꿀 수 있습니다.
+- **최근 실행**: `usage.db`에 남습니다. 열기(작업 영역을 다시 만들고 터미널을 다시 띄움), 이름 바꾸기, 삭제(항목만, 작업
+  영역 파일은 남음), **체크한 것 추가**: 위에서 체크한 프로젝트를 그 실행에 더합니다. 폴더는 열려 있는 창의 탐색기에
+  바로 들어가지만(VS Code가 작업 영역 파일을 다시 읽음), VS Code는 `folderOpen` 작업을 창이 열릴 때만 실행하므로
+  이미 열린 창에서는 한 번 클릭으로 직접 시작하세요: `Ctrl+Shift+P` → `Tasks: Run Task` → `claude: <이름>`, 또는 터미널
+  `+` 메뉴 → `claude: <이름>`. 닫혀 있던 창이면 모든 터미널과 함께 열립니다.
+- VS Code가 재시작 후 창을 복원할 때도 작업이 실행됩니다. `claude -c`면 하던 곳에서 이어집니다.
+
+```powershell
+moni-token open launch
+```
+
 ## 내 데이터 없이 써 보기
 
 ```powershell

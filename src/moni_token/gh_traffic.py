@@ -354,19 +354,20 @@ def resolve_mnemento_python(p: GhTrafficParams) -> str | None:
     return sys.executable if importlib.util.find_spec("mnemento") else None
 
 
-def registered_types(db: str) -> dict[str, str]:
+def registered_types(db: str, types: tuple[str, ...] = TYPES) -> dict[str, str]:
     """Read-only look at the Mnemento DB: for each of our types "ok", "missing" or "not_series". Opens the file in
-    SQLite read-only mode, so nothing (not even a migration) is written."""
+    SQLite read-only mode, so nothing (not even a migration) is written. The prompt log (issue #23) asks for its own
+    type."""
     uri = Path(db).resolve().as_uri() + "?mode=ro"
     con = sqlite3.connect(uri, uri=True)
     try:
         rows = con.execute("SELECT name, definition FROM schemas WHERE name IN (%s) ORDER BY version"
-                           % ",".join("?" * len(TYPES)), TYPES).fetchall()
+                           % ",".join("?" * len(types)), types).fetchall()
     finally:
         con.close()
     latest = {n: d for n, d in rows}
     out = {}
-    for t in TYPES:
+    for t in types:
         if t not in latest:
             out[t] = "missing"
             continue

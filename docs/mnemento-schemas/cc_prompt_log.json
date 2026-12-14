@@ -1,0 +1,25 @@
+{
+  "name": "cc_prompt_log",
+  "version": 1,
+  "kind": "series",
+  "description": "The owner's own Claude Code prompt log, copied from moni_token's local promptlog.db (issue #23, ADR-0015). One point per stored entry: a prompt the owner typed (including slash commands with their arguments),a compaction summary Claude Code wrote, a session title (Claude Code's ai-title or the owner's custom-title; each distinct title once, so the history stays) or a pull request link of the session. Secrets were masked before storing. For prompts, tokens, tool_calls and duration_s are moni_token's numbers from this prompt up to the next prompt of the same session (all calls of the session, subagents included). Never contains assistant answers, tool output or file contents.",
+  "keywords": ["프롬프트", "내가 쓴 프롬프트", "요청", "질문", "세션 제목", "압축 요약", "PR 링크", "prompt", "prompts", "session title", "compaction summary", "pull request"],
+  "series_key": ["entry_id"],
+  "time_field": "at",
+  "granularity": "instant",
+  "measures": ["chars", "tokens", "tool_calls", "duration_s"],
+  "fields": {
+    "entry_id": {"type": "string", "description": "Stable id of the entry: the log line's uuid for prompts and compaction summaries; kind:session:hash for titles and PR links. Re-copying the same entry updates nothing.", "indexed": true},
+    "at": {"type": "string", "format": "date-time", "description": "When the entry was logged (UTC). For titles: the last logged time before the title appeared."},
+    "session_id": {"type": "string", "description": "Claude Code session id the entry belongs to.", "indexed": true},
+    "project": {"type": "string", "description": "Project folder name of the session: the last folder of the working directory the session started in (the first cwd of its main session file). One name per session, even if the session later moved to another folder.", "indexed": true},
+    "kind": {"type": "string", "description": "What the entry is.", "enum": ["prompt", "compact_summary", "ai_title", "custom_title", "pr_link"], "labels": {"prompt": ["프롬프트", "내 요청"], "compact_summary": ["압축 요약", "대화 요약"], "ai_title": ["자동 제목", "세션 제목"], "custom_title": ["직접 붙인 제목"], "pr_link": ["PR 링크", "풀 리퀘스트"]}, "indexed": true},
+    "source": {"type": "string", "description": "Prompts only: how the prompt was entered (typed; queued while Claude was working; suggestion_accepted; slash_command = a slash command the owner typed, stored as the command name and its arguments only; unknown for older logs).", "enum": ["typed", "queued", "suggestion_accepted", "slash_command", "unknown"]},
+    "text": {"type": "string", "description": "The entry's text after secret masking: the prompt as typed (long pastes kept whole; for a slash command \"/name args\", never its output), the summary, the title, or the PR URL."},
+    "chars": {"type": "integer", "description": "Length of the original text in characters, before masking."},
+    "redacted": {"type": "integer", "description": "How many secrets (API keys, tokens, passwords in URLs, private keys) were masked in this entry."},
+    "tokens": {"type": "integer", "description": "Prompts only: tokens of all calls from this prompt up to the next prompt of the session (input, output, cache read and cache write)."},
+    "tool_calls": {"type": "integer", "description": "Prompts only: tool calls made from this prompt up to the next prompt of the session."},
+    "duration_s": {"type": "integer", "description": "Prompts only: seconds from the prompt to the last call before the next prompt."}
+  }
+}

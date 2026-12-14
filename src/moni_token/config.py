@@ -23,3 +23,8 @@ def live_path() -> Path:
 
 def db_path() -> Path:
     return data_dir() / "usage.db"
+
+
+def promptlog_db_path() -> Path:
+    """issue #23 (ADR-0015): the owner's prompts and Claude Code's titles/summaries, kept apart from usage.db."""
+    return data_dir() / "promptlog.db"
