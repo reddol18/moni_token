@@ -763,9 +763,16 @@ terminal per project, each either a new session or `claude -c` (continue the las
     workspace file's settings. The extension reads it only when the window's workspace file is
     `~/.moni_token/workspaces/launch-*.code-workspace` (only the workspace file's own value, never user or folder
     settings), checks every entry again (folder-name rule, `cwd` = a folder of this window with that name, args exactly
-    `-n <name>` or `-c -n <name>`), and creates one terminal per entry in the panel (the editor area kept only the last of several in a real run), named after the folder:
-    `claude.exe` from PATH with the args as a list (no shell). An npm install (`claude.cmd`) is started through
-    `powershell.exe -NoExit` like the fallback profile. A name that already has a terminal is skipped.
+    `-n <name>` or `-c -n <name>`), and creates one terminal per entry in the panel (the editor area kept only the last of several in a real run), named after the folder.
+    On Windows each terminal always runs Windows PowerShell with `-NoExit` (issue
+    https://github.com/reddol18/moni_token/issues/30): your profile runs first, then it moves to the project folder and
+    starts claude (`claude.exe` by its full path; an npm install runs `claude`). After `/quit` the terminal stays open
+    in the project folder and shows the restart command (`claude -c -n '<name>'`); a slow profile delays claude.
+    macOS/Linux start `claude` directly. A name that already has a terminal is skipped.
+    Every launcher workspace file also sets `"python.terminal.activateEnvironment": false` and
+    `"python-envs.terminal.autoActivationType": "off"`: the VS Code Python extensions would otherwise type their
+    environment-activation command into Claude's input box. This applies only to launcher windows; activate a Python
+    environment by hand there if you need one.
   - Adding projects to an open window rewrites the workspace file; the extension starts the added projects only.
   - When it is installed, the launcher leaves out the `moni_token: open all` task (so nothing starts twice); the
     per-project tasks and profiles stay as the manual fallback. The `/launch` page says whether it is installed.

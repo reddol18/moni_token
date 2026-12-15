@@ -1,5 +1,6 @@
 """The launcher's VS Code extension (issue #28, ADR-0017): settings block, detection, install/uninstall, the JS itself."""
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -85,6 +86,20 @@ def test_detection_follows_the_installed_folder(root, home, extdir):
     assert res["ext"] is True and [t["name"] for t in doc["settings"][ln.LAUNCH_KEY]["terminals"]] == ["alpha", "beta"]
     vscodeext.uninstall()
     assert ln.workspace_doc(ln.check_root(str(root)), [("alpha", "new")])["tasks"]["tasks"][-1]["label"] == ln.OPEN_ALL
+
+
+def test_written_workspace_turns_off_python_terminal_activation(root, home, extdir):
+    # Issue #30: the Python extensions would type their activation command into Claude's input box.
+    con = connect(home / "usage.db")
+    want = {"python.terminal.activateEnvironment": False, "python-envs.terminal.autoActivationType": "off"}
+    for step in ("without", "with"):
+        if step == "with":
+            vscodeext.install()
+        res = ln.launch(con, str(root), [{"name": "alpha"}], now_ms=NOW + (step == "with"), code=CODE, run=_runs)
+        settings = json.loads(Path(res["workspace"]).read_text("utf-8"))["settings"]
+        assert res["ext"] is (step == "with")
+        assert {k: settings.get(k) for k in want} == want
+    vscodeext.uninstall()
 
 
 def test_live_session_switch_reaches_the_settings_block(root, home, tmp_path):
@@ -346,16 +361,39 @@ def _block(root: Path, items):
     return ln.workspace_doc(ln.check_root(str(root)), items, ext=True)["settings"][ln.LAUNCH_KEY]
 
 
+PS_CMD = re.compile(r"^Set-Location -LiteralPath '((?:[^']|'')+)'; (?:& '((?:[^']|'')+)'|claude) (-c -n|-n) "
+                    r"'((?:[^']|'')+)'; Write-Host ''; Write-Host 'moni_token: claude ended\. Restart: claude -c -n "
+                    r"''((?:[^']|'')+)'''$")
+
+
+def _claude_args(t: dict) -> list[str]:
+    """The claude arguments of a created terminal: shellArgs directly, or parsed from the PowerShell command (#30)."""
+    if t["shellArgs"][:3] != ["-NoLogo", "-NoExit", "-Command"]:
+        return t["shellArgs"]
+    m = PS_CMD.match(t["shellArgs"][3])
+    assert m, t["shellArgs"][3]
+    cwd, exe, flags, name, again = (g.replace("''", "'") if g else g for g in m.groups())
+    assert cwd == t["cwd"] and name == again == t["name"]
+    return flags.split() + [name]
+
+
 def test_extension_starts_each_terminal_once_and_only_added_ones_later(jsrun, root):
     folders = [str((root / n).resolve()) for n in ("alpha", "beta", "gamma")]
     b1 = _block(root, [("alpha", "continue"), ("beta", "new")])
     b2 = _block(root, [("alpha", "continue"), ("beta", "new"), ("gamma", "new")])
     out = jsrun(block=b1, folders=folders[:2], open=["beta"], next={"block": b2, "folders": folders})
     (a,) = out["first"]   # beta already has a terminal of that name: not started again
-    assert a == {"name": "alpha", "cwd": folders[0], "location": 1, "isTransient": True, "shellPath": jsrun.exe,
-                 "shellArgs": ["-c", "-n", "alpha"]}
+    if sys.platform == "win32":   # through Windows PowerShell, claude.exe by its full path (#30)
+        assert a["shellPath"].lower().endswith("\\system32\\windowspowershell\\v1.0\\powershell.exe")
+        assert a["shellArgs"][3].startswith(f"Set-Location -LiteralPath '{folders[0]}'; & '{jsrun.exe}' -c -n 'alpha';")
+    else:
+        assert a["shellPath"] == jsrun.exe and a["shellArgs"] == ["-c", "-n", "alpha"]
+    assert {k: a[k] for k in ("name", "cwd", "location", "isTransient")} == {
+        "name": "alpha", "cwd": folders[0], "location": 1, "isTransient": True}
+    assert set(a) == {"name", "cwd", "location", "isTransient", "shellPath", "shellArgs"}
+    assert _claude_args(a) == ["-c", "-n", "alpha"]
     (g,) = out["second"]   # the launcher added gamma: only gamma starts
-    assert g["name"] == "gamma" and g["shellArgs"] == ["-n", "gamma"] and g["cwd"] == folders[2]
+    assert g["name"] == "gamma" and _claude_args(g) == ["-n", "gamma"] and g["cwd"] == folders[2]
     assert out["warnings"] == []
     assert out["names"] == [True, True, True, True, False, False, False, False, False, False]
 
@@ -368,7 +406,7 @@ def test_extension_looks_again_when_the_settings_lag_behind_the_folders(jsrun, r
     assert [t["name"] for t in out["first"]] == ["alpha", "beta"]
     assert out["atEvent"] == []   # gamma's folder is there, its entry not yet
     (g,) = out["later"]           # a retry finds it; alpha and beta are not started again
-    assert g["name"] == "gamma" and g["shellArgs"] == ["-c", "-n", "gamma"] and g["cwd"] == folders[2]
+    assert g["name"] == "gamma" and _claude_args(g) == ["-c", "-n", "gamma"] and g["cwd"] == folders[2]
     assert out["warnings"] == []
 
 
@@ -380,7 +418,7 @@ def test_extension_reads_the_workspace_file_when_the_configuration_never_catches
     out = jsrun(block=b1, folders=folders[:2], stale={"folders": folders, "block": b2, "fileFirst": True,
                                                       "waitMs": 100})
     (g,) = out["atEvent"]   # read from the file at the folder event itself
-    assert g["name"] == "gamma" and g["shellArgs"] == ["-c", "-n", "gamma"] and out["later"] == []
+    assert g["name"] == "gamma" and _claude_args(g) == ["-c", "-n", "gamma"] and out["later"] == []
 
 
 def test_extension_falls_back_to_the_configuration_when_the_file_is_not_plain_json(jsrun, root):
@@ -432,4 +470,64 @@ def test_extension_falls_back_to_powershell_for_an_npm_claude(jsrun, root, tmp_p
     folders = [str((root / "beta").resolve())]
     (t,) = jsrun(block=_block(root, [("beta", "continue")]), folders=folders, path=str(npm))["first"]
     assert t["shellPath"].lower().endswith("\\system32\\windowspowershell\\v1.0\\powershell.exe")
-    assert t["shellArgs"] == ["-NoLogo", "-NoExit", "-Command", "claude -c -n 'beta'"] and t["cwd"] == folders[0]
+    assert t["shellArgs"] == ["-NoLogo", "-NoExit", "-Command",
+                              f"Set-Location -LiteralPath '{folders[0]}'; claude -c -n 'beta'; Write-Host ''; "
+                              "Write-Host 'moni_token: claude ended. Restart: claude -c -n ''beta'''"]
+    assert t["cwd"] == folders[0] and "-NoProfile" not in t["shellArgs"]
+
+
+PS_HARNESS = r"""
+const Module = require('module');
+const load = Module._load;
+Module._load = function (req, ...rest) {
+  return req === 'vscode' ? { TerminalLocation: { Panel: 1 } } : load.call(this, req, ...rest);
+};
+const ext = require(process.argv[2]);
+const env = { SystemRoot: 'C:\\Windows' };
+const out = [
+  ext.terminalOptions({ name: 'my proj', cwd: "C:\\it's here\\my proj", args: ['-n', 'my proj'] },
+                      { kind: 'exe', path: "C:\\Users\\o'neil\\bin\\claude.exe" }, env, true),
+  ext.terminalOptions({ name: 'a', cwd: '/home/a', args: ['-c', '-n', 'a'] }, { kind: 'exe', path: '/bin/claude' }, env,
+                      false),
+];
+console.log(JSON.stringify(out));
+"""
+
+
+def test_powershell_command_quotes_every_value_and_keeps_the_profile(tmp_path):
+    if NODE is None:
+        pytest.skip("node is not installed")
+    h = tmp_path / "ps.js"
+    h.write_text(PS_HARNESS, encoding="utf-8")
+    p = subprocess.run([NODE, str(h), str(EXT_SRC / "extension.js")], capture_output=True, text=True,
+                       encoding="utf-8", timeout=60)
+    assert p.returncode == 0, p.stderr
+    win, other = json.loads(p.stdout)
+    assert win["shellPath"] == "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+    assert win["shellArgs"][:3] == ["-NoLogo", "-NoExit", "-Command"] and "-NoProfile" not in win["shellArgs"]
+    assert win["shellArgs"][3] == ("Set-Location -LiteralPath 'C:\\it''s here\\my proj'; "
+                                   "& 'C:\\Users\\o''neil\\bin\\claude.exe' -n 'my proj'; Write-Host ''; "
+                                   "Write-Host 'moni_token: claude ended. Restart: claude -c -n ''my proj'''")
+    assert _claude_args(win) == ["-n", "my proj"]
+    # macOS/Linux: claude stays the terminal's own process, as before
+    assert other["shellPath"] == "/bin/claude" and other["shellArgs"] == ["-c", "-n", "a"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="runs Windows PowerShell")
+def test_powershell_parses_the_command_into_the_expected_call(tmp_path):
+    # Let PowerShell's own parser read the command: one Set-Location, one call of the exe with exactly these arguments.
+    cmd = ("Set-Location -LiteralPath 'C:\\it''s here\\my proj'; & 'C:\\o''neil\\claude.exe' -c -n 'my proj'; "
+           "Write-Host ''; Write-Host 'moni_token: claude ended. Restart: claude -c -n ''my proj'''")
+    script = tmp_path / "parse.ps1"
+    script.write_text(
+        "$t=$null;$e=$null;$a=[System.Management.Automation.Language.Parser]::ParseInput($env:MT_CMD,[ref]$t,[ref]$e);"
+        "if($e.Count){'ERR';exit 1};"
+        "$a.FindAll({param($n) $n -is [System.Management.Automation.Language.CommandAst]},$true)|"
+        "%{ ($_.CommandElements|%{ if($_.Value -ne $null){$_.Value}else{$_.Extent.Text} }) -join '|' }",
+        encoding="utf-8")
+    p = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script)],
+                       capture_output=True, text=True, env={**os.environ, "MT_CMD": cmd}, timeout=60)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert p.stdout.splitlines()[:4] == [
+        "Set-Location|-LiteralPath|C:\\it's here\\my proj", "C:\\o'neil\\claude.exe|-c|-n|my proj",
+        "Write-Host|", "Write-Host|moni_token: claude ended. Restart: claude -c -n 'my proj'"]

@@ -5,7 +5,7 @@
 // - start one `claude` terminal per entry of the workspace file's "moniToken.launch" setting, and later only the entries
 // the launcher adds. Anywhere else it does nothing. Every entry is checked again here: the name is a folder name the
 // launcher accepts, cwd is a folder of this window with that name, args are exactly [-c] -n <name>.
-// No network, no telemetry, no file writes, no command other than claude.
+// No network, no telemetry, no file writes, no command other than claude (on Windows inside Windows PowerShell, #30).
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -125,14 +125,27 @@ function resolveClaude(env, isFile) {
   return null;
 }
 
+// A PowerShell single-quoted string: nothing inside is expanded; a ' is written twice.
+const psq = (s) => `'${String(s).replace(/'/g, "''")}'`;
+
+// The -Command text for one entry (issue #30): back to the project folder (the profile may have moved), claude, then a
+// restart hint. claude.exe is called by its full path so a `claude` alias or function from the profile changes nothing.
+function psCommand(entry, claude) {
+  const flags = entry.args.slice(0, -1).join(' ');   // '-c -n' or '-n' (validate() allows nothing else)
+  const exe = claude.kind === 'exe' ? `& ${psq(claude.path)}` : 'claude';
+  return `Set-Location -LiteralPath ${psq(entry.cwd)}; ${exe} ${flags} ${psq(entry.name)}; Write-Host ''; `
+    + `Write-Host ${psq(`moni_token: claude ended. Restart: claude -c -n ${psq(entry.name)}`)}`;
+}
+
 // createTerminal options for one entry. name and args passed validate(); the name has no quote character.
-function terminalOptions(entry, claude, env) {
+// Windows (issue #30): always through Windows PowerShell with -NoExit and without -NoProfile, so the user's profile runs
+// first and /quit leaves the terminal open in the project folder. Elsewhere claude is the terminal's process (untested).
+function terminalOptions(entry, claude, env, win = WIN) {
   // Panel, not Editor: real runs (2026-12-14) kept only the last of N terminals opened in the editor area.
   const base = { name: entry.name, cwd: entry.cwd, location: vscode.TerminalLocation.Panel, isTransient: true };
-  if (claude.kind === 'exe') return { ...base, shellPath: claude.path, shellArgs: entry.args };
-  const flags = entry.args.slice(0, -1).join(' ');
+  if (!win && claude.kind === 'exe') return { ...base, shellPath: claude.path, shellArgs: entry.args };
   const ps = path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  return { ...base, shellPath: ps, shellArgs: ['-NoLogo', '-NoExit', '-Command', `claude ${flags} '${entry.name}'`] };
+  return { ...base, shellPath: ps, shellArgs: ['-NoLogo', '-NoExit', '-Command', psCommand(entry, claude)] };
 }
 
 const isFileSync = (p) => {
@@ -158,7 +171,7 @@ function activate(context) {
     mine.delete(t);
     const code = t.exitStatus ? t.exitStatus.code : undefined;
     say(`closed ${t.name} exit=${code}`);
-    if (code) vscode.window.showWarningMessage(`moni_token: ${t.name} claude exited (code ${code}).`);
+    if (code) vscode.window.showWarningMessage(`moni_token: the ${t.name} terminal exited (code ${code}).`);
   }));
 
   // Real run (2026-12-14): when the launcher added a project, the folder event came while the configuration still held
@@ -227,4 +240,4 @@ function activate(context) {
 function deactivate() {}
 
 module.exports = { activate, deactivate, nameOk, isLauncherWorkspace, readBlock, validate, resolveClaude,
-  terminalOptions };
+  terminalOptions, psCommand };

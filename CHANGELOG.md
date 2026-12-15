@@ -46,12 +46,19 @@
     always writes a `moniToken.launch` settings block (`version`, `terminals: [{name, cwd, args}]`); the extension
     (plain `extension.js` + `package.json` in `src/moni_token/vscode_ext/`, no dependencies) acts only in
     `~/.moni_token/workspaces/launch-*.code-workspace` windows, reads only the workspace file's value, re-checks every
-    entry, and creates panel terminals (the editor area kept only the last of several in a real run) named after the folder: `claude.exe` from PATH with an argument list (npm
-    `claude.cmd`: `powershell.exe -NoExit`), `isTransient`, skipping names that already have a terminal. Projects
+    entry, and creates panel terminals (the editor area kept only the last of several in a real run) named after the folder: on Windows always Windows PowerShell with
+    `-NoExit` (profile first, then `Set-Location` to the project and `claude.exe` by full path, npm: `claude`; macOS/
+    Linux: the exe directly), `isTransient`, skipping names that already have a terminal. Projects
     added to an open window start by themselves (configuration change). With the extension installed the launcher
     leaves out the `moni_token: open all` task; the page shows whether it is installed.
     `moni-token setup vscode-ext [--remove]` copies it to `~/.vscode/extensions/moni-token.launcher-<version>/` and
     adds/removes only its own `extensions.json` entry (backup first; VS Code 1.150 loads user extensions from that list).
+    - Terminals through PowerShell (issue https://github.com/reddol18/moni_token/issues/30): the user's profile now
+      runs before claude, and after `/quit` the terminal stays in the project folder with the restart command
+      (`claude -c -n '<name>'`) instead of closing; the close warning says "the <name> terminal exited".
+      - Launcher workspace files (with or without the extension) set `python.terminal.activateEnvironment: false` and
+        `python-envs.terminal.autoActivationType: "off"`: in a real run the Python extensions typed their activation
+        command into each new PowerShell terminal, where claude was already running, so it landed in Claude's input.
 - Map server: a refused POST's body is read before the 403, so Windows no longer resets the connection (the
   occasional `ConnectionAbortedError` in the server tests).
 - **Prompt log** (issue https://github.com/reddol18/moni_token/issues/23, [ADR-0015](docs/adr/0015-prompt-log.md)),

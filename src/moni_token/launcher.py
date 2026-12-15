@@ -236,6 +236,11 @@ def _open_all(labels: list[str]) -> dict:
 LAUNCH_KEY = "moniToken.launch"
 
 
+# Issue #30: the VS Code Python extensions type their environment-activation command into every new terminal; claude
+# is already running there, so it would land in Claude's input box. Off in launcher windows only (workspace settings).
+NO_PY_ACTIVATE = {"python.terminal.activateEnvironment": False, "python-envs.terminal.autoActivationType": "off"}
+
+
 def _launch_block(terms: list[dict]) -> dict:
     return {"version": 1, "terminals": terms}
 
@@ -261,7 +266,7 @@ def workspace_doc(root: Path, items: list[tuple[str, str]], ext: bool | None = N
         terms.append({"name": name, "cwd": path, "args": _claude_args(name, mode)})
     if tasks and not ext:
         tasks.append(_open_all([tk["label"] for tk in tasks]))
-    settings = {"terminal.integrated.defaultLocation": "editor", LAUNCH_KEY: _launch_block(terms)}
+    settings = {"terminal.integrated.defaultLocation": "editor", **NO_PY_ACTIVATE, LAUNCH_KEY: _launch_block(terms)}
     if profiles:
         settings[f"terminal.integrated.profiles.{plat}"] = profiles
     return {"folders": folders, "settings": settings, "tasks": {"version": "2.0.0", "tasks": tasks}}

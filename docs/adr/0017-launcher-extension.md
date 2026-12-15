@@ -146,3 +146,30 @@ ADR-0016은 작업 영역 파일의 `tasks`로 프로젝트마다 `claude` 터�
   (7) 신뢰 안 한 창에서도 뜨는지.
 - 한계: 다른 VS Code 프로필(사용자 프로필별 extensions.json)과 Insiders(`~/.vscode-insiders`)는 다루지 않는다. VS Code UI에서
   확장을 "사용 안 함"으로 두면 페이지는 설치됨으로 보이지만 터미널이 안 뜬다(저장소 상태는 읽지 않음) — 그때는 작업·프로필로.
+
+## 보충 (2026-12-15, 이슈 #30): Windows에서는 항상 PowerShell을 거친다
+
+- 맥락: `claude.exe`가 터미널의 프로세스 자체라서 `/quit` 하면 터미널이 닫혀 다시 띄워야 했다(사용자, 2026-12-15).
+  또 사용자의 PowerShell 프로필이 먼저 실행된 뒤 claude가 떠야 한다.
+- 결정: Windows에서는 설치 방식과 상관없이 `powershell.exe -NoLogo -NoExit -Command "<명령>"`으로 띄운다. 명령은
+  `Set-Location -LiteralPath '<cwd>'; & '<claude.exe 절대 경로>' [-c] -n '<name>'; Write-Host ''; Write-Host 'moni_token:
+  claude ended. Restart: claude -c -n ''<name>'''`(npm 설치면 `& '…'` 대신 `claude`).
+  - `-NoProfile`을 붙이지 않는다: PowerShell은 프로필을 모두 실행한 뒤 `-Command`를 실행한다(이 PC: Windows PowerShell
+    5.1만 있음, CurrentUser 프로필 2개, 정책 RemoteSigned).
+  - `Set-Location`을 먼저: 프로필이 폴더를 옮겨도 프로젝트 폴더에서 시작한다.
+  - `claude.exe`를 절대 경로로 부른다: 프로필의 `claude` 별칭·함수가 실행 대상을 바꾸지 못한다.
+  - 모든 값은 작은따옴표 문자열(안의 `'`는 두 번)이라 PowerShell이 확장하지 않는다. 이름은 원래대로 `nameOk`(따옴표·`$`·`;`·
+    앞의 `-` 불가)를 통과한 것만, args는 `[-c] -n <name>` 두 모양만 받는다. 테스트가 PowerShell 파서로 명령이 Set-Location
+    하나, claude 호출 하나(정확히 그 인자), Write-Host 둘로만 나뉘는지 확인한다.
+  - macOS/Linux는 그대로(직접 실행, 시험 안 함).
+- 위 "셸 없이 인자 목록" 결정과 `sendText` 기각 이유(셸 해석)를 이 범위에서 바꾼다. 셸에 들어가는 것은 확장이 고정된
+  틀로 만든 문자열이고 작업 영역 파일의 값은 검사를 통과한 이름·경로·플래그뿐이라, npm 설치 경로가 이미 쓰던 위험과 같다.
+  `sendText`는 여전히 쓰지 않는다(이미 떠 있는 셸에 글자를 넣는 방식은 프로필 실행 중 입력이 섞일 수 있음).
+- 결과: `/quit` 뒤 터미널은 프로젝트 폴더의 PowerShell 프롬프트로 남고 다시 시작 명령을 보여 준다. 프로필이 느리면
+  claude도 그만큼 늦게 뜬다. 터미널 종료 코드는 이제 PowerShell의 것이다(경고 문구를 "터미널이 끝남"으로 바꿈).
+- 추가(실측, 사용자 2026-12-15): VS Code Python 확장(ms-python.python 2026.14, ms-python.vscode-python-envs 1.46)이 새
+  PowerShell 터미널마다 환경 활성화 명령을 쳐 넣었고, 이미 떠 있는 claude의 입력창에 그 글자가 들어갔다. 그래서 런처가
+  쓰는 작업 영역 파일 settings에 확장 유무와 상관없이 `"python.terminal.activateEnvironment": false`,
+  `"python-envs.terminal.autoActivationType": "off"`를 넣는다(이름·허용 값은 설치된 확장의 package.json에서 확인:
+  `command`·`shellStartup`·`off`). 작업 영역 설정이라 런처 창에만 적용되고, 그 창에서 Python 환경이 필요하면 직접 활성화한다.
+  두 번째 키의 scope가 `machine`이라 VS Code가 작업 영역 값을 무시할 수 있다 — 실측으로 확인한다.

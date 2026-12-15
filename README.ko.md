@@ -730,9 +730,15 @@ moni-token open prompts
   - 런처는 작업 영역 파일 settings에 항상 `"moniToken.launch": {"version": 1, "terminals": [{"name", "cwd", "args"}]}`를
     씁니다. 확장은 창의 작업 영역 파일이 `~/.moni_token/workspaces/launch-*.code-workspace`일 때만 이 값을 읽고(작업 영역
     파일 자체의 값만, 사용자·폴더 설정은 안 읽음), 항목마다 다시 검사한 뒤(폴더 이름 규칙, `cwd` = 이 창의 같은 이름
-    폴더, args는 정확히 `-n <이름>` 또는 `-c -n <이름>`) 패널(아래쪽 터미널 영역)에 폴더 이름의 터미널을 하나씩 만듭니다(실측에서 편집기 영역에 여러 개를 열면 마지막 하나만 남았음). PATH의
-    `claude.exe`를 인자 목록으로 직접 실행합니다(셸 없음). npm 설치(`claude.cmd`)면 대체 프로필처럼
-    `powershell.exe -NoExit`로 띄웁니다. 같은 이름의 터미널이 이미 있으면 건너뜁니다.
+    폴더, args는 정확히 `-n <이름>` 또는 `-c -n <이름>`) 패널(아래쪽 터미널 영역)에 폴더 이름의 터미널을 하나씩 만듭니다(실측에서 편집기 영역에 여러 개를 열면 마지막 하나만 남았음).
+    Windows에서는 터미널마다 항상 Windows PowerShell을 `-NoExit`로 띄웁니다(이슈
+    https://github.com/reddol18/moni_token/issues/30): 사용자 프로필이 먼저 실행되고, 프로젝트 폴더로 옮긴 뒤 claude를
+    시작합니다(`claude.exe`는 전체 경로로, npm 설치면 `claude`). `/quit` 후에도 터미널은 프로젝트 폴더에 남아 다시
+    시작하는 명령(`claude -c -n '<이름>'`)을 보여 줍니다. 프로필이 느리면 claude도 늦게 뜹니다. macOS·Linux는
+    `claude`를 바로 실행합니다. 같은 이름의 터미널이 이미 있으면 건너뜁니다.
+    런처의 작업 영역 파일은 모두 `"python.terminal.activateEnvironment": false`와
+    `"python-envs.terminal.autoActivationType": "off"`도 씁니다. 그러지 않으면 VS Code Python 확장이 환경 활성화 명령을
+    Claude 입력창에 쳐 넣습니다. 런처 창에만 적용되니, 그 창에서 Python 환경이 필요하면 직접 활성화하세요.
   - 열린 창에 프로젝트를 추가하면 작업 영역 파일이 다시 쓰이고, 확장은 추가된 프로젝트만 띄웁니다.
   - 확장이 설치돼 있으면 런처는 `moni_token: open all` 작업을 빼서 두 번 뜨지 않게 합니다. 프로젝트별 작업·프로필은
     수동 대체 수단으로 남습니다. `/launch` 페이지에 설치 여부가 나옵니다.
