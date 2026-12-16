@@ -265,7 +265,26 @@ HARNESS = r"""
 const Module = require('module');
 const fs = require('fs');
 const sc = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-const created = [], warnings = [], listeners = {};
+const created = [], warnings = [], listeners = {}, timeline = [], shows = [];
+// Fake clock: the extension's setTimeout/clearTimeout (stagger and retry timers) run only when advance() passes them.
+let now = 0, seq = 0;
+const timers = new Map();
+global.setTimeout = (f, ms) => { const id = ++seq; timers.set(id, { at: now + (ms || 0), f }); return id; };
+global.clearTimeout = (id) => { timers.delete(id); };
+const advance = (ms) => {
+  const end = now + ms;
+  for (;;) {
+    let best = null;
+    for (const [id, t] of timers) if (t.at <= end && (!best || t.at < best[1].at)) best = [id, t];
+    if (!best) break;
+    timers.delete(best[0]);
+    now = best[1].at;
+    best[1].f();
+  }
+  now = end;
+};
+// sc.openAt: {name: ms} - the user opens a terminal of that name at that time
+Object.entries(sc.openAt || {}).forEach(([name, ms]) => setTimeout(() => vscode.window.terminals.push({ name }), ms));
 // block = what VS Code's configuration reports; the workspace file on disk is written separately (writeWs), as the
 // launcher does. sc.fileText replaces the file's text (e.g. JSON with comments the extension cannot parse).
 let block = sc.block, folders = sc.folders;
@@ -287,7 +306,10 @@ const vscode = {
   },
   window: {
     terminals: sc.open.map((name) => ({ name })),
-    createTerminal: (o) => { created.push(o); vscode.window.terminals.push({ name: o.name }); return {}; },
+    createTerminal: (o) => {
+      created.push(o); timeline.push([now, o.name]); vscode.window.terminals.push({ name: o.name });
+      return { show: (keep) => shows.push([o.name, keep]) };
+    },
     showWarningMessage: (m) => warnings.push(m),
     showErrorMessage: (m) => warnings.push(m),
     createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
@@ -299,12 +321,14 @@ Module._load = function (req, ...rest) { return req === 'vscode' ? vscode : load
 process.env.MONI_TOKEN_HOME = sc.home;
 process.env.PATH = sc.path;
 const ext = require(sc.ext);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-(async () => {
-  const out = {};
-  ext.activate({ subscriptions: [] });
-  out.first = created.splice(0);
+(() => {
+  const out = { stagger: ext.STAGGER_MS };
+  const ctx = { subscriptions: [] };
+  ext.activate(ctx);
+  out.first = created.splice(0);   // created synchronously by activate()
   if (sc.next) {
+    advance(sc.next.atMs || 0);
+    out.before = created.splice(0);
     block = sc.next.block; folders = sc.next.folders; writeWs(block);
     if (listeners.folders) listeners.folders({});
     if (listeners.config) listeners.config({ affectsConfiguration: (k) => k === 'moniToken.launch' });
@@ -312,18 +336,32 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   }
   if (sc.stale) {
     // real runs 2026-12-14: the launcher rewrote the file, the folder event came, the configuration never caught up
+    advance(sc.stale.atMs || 0);
+    out.before = created.splice(0);
     folders = sc.stale.folders;
     if (sc.stale.fileFirst) writeWs(sc.stale.block);
     if (listeners.folders) listeners.folders({});
     out.atEvent = created.splice(0);
     if (!sc.stale.fileFirst) { block = sc.stale.block; writeWs(block); }   // file written late: a retry finds it
-    await sleep(sc.stale.waitMs);
+    advance(sc.stale.waitMs);
     out.later = created.splice(0);
   }
+  if (sc.disposeAtMs !== undefined) {
+    advance(sc.disposeAtMs - now);
+    out.beforeDispose = created.splice(0);
+    ctx.subscriptions.forEach((s) => s.dispose());
+    out.timersAfterDispose = [...timers.values()].filter((t) => t.at > now).length;
+  }
+  if (sc.drainMs) {
+    advance(sc.drainMs);
+    out.drained = created.splice(0);
+  }
+  out.timeline = timeline;
+  out.shows = shows;
   out.warnings = warnings;
   out.names = ['ok', 'a.b-c d', '.hidden', '한글_1', '-n', 'x.', 'a\'b', '..', 'a$b', 'a;b'].map(ext.nameOk);
   console.log(JSON.stringify(out));
-  process.exit(0);   // do not wait for the extension's pending retries
+  process.exit(0);
 })();
 """
 
@@ -381,8 +419,9 @@ def test_extension_starts_each_terminal_once_and_only_added_ones_later(jsrun, ro
     folders = [str((root / n).resolve()) for n in ("alpha", "beta", "gamma")]
     b1 = _block(root, [("alpha", "continue"), ("beta", "new")])
     b2 = _block(root, [("alpha", "continue"), ("beta", "new"), ("gamma", "new")])
-    out = jsrun(block=b1, folders=folders[:2], open=["beta"], next={"block": b2, "folders": folders})
+    out = jsrun(block=b1, folders=folders[:2], open=["beta"], next={"block": b2, "folders": folders, "atMs": 6000})
     (a,) = out["first"]   # beta already has a terminal of that name: not started again
+    assert out["before"] == []
     if sys.platform == "win32":   # through Windows PowerShell, claude.exe by its full path (#30)
         assert a["shellPath"].lower().endswith("\\system32\\windowspowershell\\v1.0\\powershell.exe")
         assert a["shellArgs"][3].startswith(f"Set-Location -LiteralPath '{folders[0]}'; & '{jsrun.exe}' -c -n 'alpha';")
@@ -402,8 +441,9 @@ def test_extension_looks_again_when_the_settings_lag_behind_the_folders(jsrun, r
     folders = [str((root / n).resolve()) for n in ("alpha", "beta", "gamma")]
     b1 = _block(root, [("alpha", "new"), ("beta", "new")])
     b2 = _block(root, [("alpha", "new"), ("beta", "new"), ("gamma", "continue")])
-    out = jsrun(block=b1, folders=folders[:2], stale={"folders": folders, "block": b2, "waitMs": 1500})
-    assert [t["name"] for t in out["first"]] == ["alpha", "beta"]
+    out = jsrun(block=b1, folders=folders[:2], stale={"folders": folders, "block": b2, "waitMs": 1500,
+                                                      "atMs": 11000})
+    assert [t["name"] for t in out["first"]] == ["alpha"] and [t["name"] for t in out["before"]] == ["beta"]
     assert out["atEvent"] == []   # gamma's folder is there, its entry not yet
     (g,) = out["later"]           # a retry finds it; alpha and beta are not started again
     assert g["name"] == "gamma" and _claude_args(g) == ["-c", "-n", "gamma"] and g["cwd"] == folders[2]
@@ -416,9 +456,54 @@ def test_extension_reads_the_workspace_file_when_the_configuration_never_catches
     b1 = _block(root, [("alpha", "new"), ("beta", "new")])
     b2 = _block(root, [("alpha", "new"), ("beta", "new"), ("gamma", "continue")])
     out = jsrun(block=b1, folders=folders[:2], stale={"folders": folders, "block": b2, "fileFirst": True,
-                                                      "waitMs": 100})
+                                                      "waitMs": 100, "atMs": 11000})
+    assert [t["name"] for t in out["before"]] == ["beta"]
     (g,) = out["atEvent"]   # read from the file at the folder event itself
     assert g["name"] == "gamma" and _claude_args(g) == ["-c", "-n", "gamma"] and out["later"] == []
+
+
+def _four(root: Path):
+    names = ["alpha", "beta", "gamma", "delta"]
+    (root / "delta").mkdir(exist_ok=True)
+    return names, [str((root / n).resolve()) for n in names]
+
+
+def test_extension_starts_terminals_one_after_another(jsrun, root):
+    # 12-16/17: 8 claude sessions started in one tick made mnemento miss the 30 s MCP connect timeout in 7 of them.
+    names, folders = _four(root)
+    out = jsrun(block=_block(root, [(n, "new") for n in names]), folders=folders, drainMs=60000)
+    gap = out["stagger"]
+    assert gap == 5000
+    assert [t["name"] for t in out["first"]] == ["alpha"]   # only the first one synchronously
+    assert [t["name"] for t in out["drained"]] == names[1:]
+    assert out["timeline"] == [[i * gap, n] for i, n in enumerate(names)]
+    assert out["shows"] == [[n, True] for n in names]   # the panel is shown after each, focus kept
+
+
+def test_staggered_entry_is_skipped_when_its_terminal_was_opened_while_it_waited(jsrun, root):
+    names, folders = _four(root)
+    out = jsrun(block=_block(root, [(n, "new") for n in names]), folders=folders, openAt={"beta": 2000},
+                drainMs=60000)
+    # beta skipped at its turn (5 s); nothing started there, so gamma goes at once and delta one gap later
+    assert out["timeline"] == [[0, "alpha"], [5000, "gamma"], [10000, "delta"]]
+
+
+def test_entry_added_while_the_queue_drains_joins_the_same_chain(jsrun, root):
+    names, folders = _four(root)
+    b1 = _block(root, [(n, "new") for n in names[:3]])
+    b2 = _block(root, [(n, "new") for n in names])
+    out = jsrun(block=b1, folders=folders[:3], next={"block": b2, "folders": folders, "atMs": 6000}, drainMs=60000)
+    assert [t["name"] for t in out["before"]] == ["beta"] and out["second"] == []   # delta waits behind gamma
+    # each name once, the same gap throughout: no second chain started by the folder/config events
+    assert out["timeline"] == [[0, "alpha"], [5000, "beta"], [10000, "gamma"], [15000, "delta"]]
+
+
+def test_dispose_clears_the_pending_stagger_timer(jsrun, root):
+    names, folders = _four(root)
+    out = jsrun(block=_block(root, [(n, "new") for n in names]), folders=folders, disposeAtMs=7000, drainMs=60000)
+    assert [t["name"] for t in out["beforeDispose"]] == ["beta"]
+    assert out["timersAfterDispose"] == 0 and out["drained"] == []
+    assert [n for _, n in out["timeline"]] == ["alpha", "beta"]
 
 
 def test_extension_falls_back_to_the_configuration_when_the_file_is_not_plain_json(jsrun, root):

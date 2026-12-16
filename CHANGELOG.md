@@ -59,6 +59,10 @@
       - Launcher workspace files (with or without the extension) set `python.terminal.activateEnvironment: false` and
         `python-envs.terminal.autoActivationType: "off"`: in a real run the Python extensions typed their activation
         command into each new PowerShell terminal, where claude was already running, so it landed in Claude's input.
+    - Staggered start (2026-12-17): the extension creates the first terminal at once and each next one 5 s later
+      (`STAGGER_MS`; entries added to an open window join the same queue, a name opened meanwhile is skipped at its
+      turn, the timer is cleared on dispose). Started together, 8 (5) sessions saturated a 6-core PC and the stdio
+      MCP server `mnemento` missed Claude Code's 30 s connect timeout in 7 of 8 (3 of 5).
 - Map server: a refused POST's body is read before the 403, so Windows no longer resets the connection (the
   occasional `ConnectionAbortedError` in the server tests).
 - **Prompt log** (issue https://github.com/reddol18/moni_token/issues/23, [ADR-0015](docs/adr/0015-prompt-log.md)),

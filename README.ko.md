@@ -736,6 +736,8 @@ moni-token open prompts
     시작합니다(`claude.exe`는 전체 경로로, npm 설치면 `claude`). `/quit` 후에도 터미널은 프로젝트 폴더에 남아 다시
     시작하는 명령(`claude -c -n '<이름>'`)을 보여 줍니다. 프로필이 느리면 claude도 늦게 뜹니다. macOS·Linux는
     `claude`를 바로 실행합니다. 같은 이름의 터미널이 이미 있으면 건너뜁니다.
+    터미널은 5초 간격으로 하나씩 뜹니다(나중에 추가한 프로젝트도 같은 줄 뒤에 섭니다). 한꺼번에 띄우면 8개 세션이 PC를
+    포화시켜 대부분의 세션에서 `mnemento` MCP 서버가 Claude Code의 30초 연결 제한을 넘겼기 때문입니다.
     런처의 작업 영역 파일은 모두 `"python.terminal.activateEnvironment": false`와
     `"python-envs.terminal.autoActivationType": "off"`도 씁니다. 그러지 않으면 VS Code Python 확장이 환경 활성화 명령을
     Claude 입력창에 쳐 넣습니다. 런처 창에만 적용되니, 그 창에서 Python 환경이 필요하면 직접 활성화하세요.

@@ -769,6 +769,8 @@ terminal per project, each either a new session or `claude -c` (continue the las
     starts claude (`claude.exe` by its full path; an npm install runs `claude`). After `/quit` the terminal stays open
     in the project folder and shows the restart command (`claude -c -n '<name>'`); a slow profile delays claude.
     macOS/Linux start `claude` directly. A name that already has a terminal is skipped.
+    The terminals start one after another, 5 s apart (projects added later join the same queue): started all at once,
+    8 sessions overloaded the PC and the `mnemento` MCP server missed Claude Code's 30 s connect timeout in most of them.
     Every launcher workspace file also sets `"python.terminal.activateEnvironment": false` and
     `"python-envs.terminal.autoActivationType": "off"`: the VS Code Python extensions would otherwise type their
     environment-activation command into Claude's input box. This applies only to launcher windows; activate a Python

@@ -15,6 +15,12 @@ const KEY = 'moniToken.launch';
 const MAX_TERMINALS = 20;
 // Look again after a folder change the configuration has not caught up with (see sync below).
 const RETRY_MS = [250, 1000, 3000, 8000];
+// Start the terminals one after another, this far apart, not all in one tick. Measured 2026-12-16/17 (6-core PC): with
+// 8 (and 5) claude sessions started together the CPU was saturated and the stdio MCP server "mnemento" (~1.4 s alone)
+// missed Claude Code's 30 s connect timeout in 7 of 8 (3 of 5) sessions, while 6-10 mnemento servers started alone at
+// once did not. So the burst of claude startups is the cause; 5 s is several times a lone server's start and lets each
+// claude get through its own startup before the next begins, at a cost of 35 s for 8 terminals.
+const STAGGER_MS = 5000;
 const WIN = process.platform === 'win32';
 // launcher.NAME_RX / name_ok: Python's \w is Unicode letters, numbers and _.
 const NAME_RX = /^\.?[\p{L}\p{N}_][\p{L}\p{N}_.\- ]{0,99}$/u;
@@ -192,6 +198,31 @@ function activate(context) {
   };
   context.subscriptions.push({ dispose() { if (timer) clearTimeout(timer); timer = null; } });
 
+  // Terminals waiting for their turn (STAGGER_MS). One chain for the whole window: an entry a later sync() finds (a
+  // project added to the open window) joins this queue, so there is never a second chain starting terminals in parallel.
+  const queue = [];
+  let qTimer = null;
+  const startNext = () => {
+    qTimer = null;
+    while (queue.length) {
+      const { entry: e, claude } = queue.shift();
+      // Checked at its turn, not when queued: the user may have opened a terminal of that name while it waited.
+      if (vscode.window.terminals.some((t) => norm(t.name) === norm(e.name))) {
+        say(`skip ${e.name}: a terminal with that name is open`);
+        continue;   // nothing started, so no reason to wait before the next
+      }
+      const t = vscode.window.createTerminal(terminalOptions(e, claude, env));
+      mine.add(t);
+      say(`created ${e.name} args=${e.args.slice(0, -1).join(' ')} queued=${queue.length}`);
+      // Panel terminals are created hidden; open the panel so the tabs are visible (keep focus where it is).
+      if (t && typeof t.show === 'function') t.show(true);
+      // The gap follows every start, also the last one, so an entry added right after still waits its turn.
+      qTimer = setTimeout(startNext, STAGGER_MS);
+      return;
+    }
+  };
+  context.subscriptions.push({ dispose() { if (qTimer) clearTimeout(qTimer); qTimer = null; queue.length = 0; } });
+
   const sync = (why) => {
     // Only the workspace file's own value: not user settings, not a project's .vscode/settings.json.
     const { src, block } = readBlock(wsFile,
@@ -213,21 +244,13 @@ function activate(context) {
       vscode.window.showErrorMessage('moni_token: claude was not found on PATH; no terminal started.');
       return;
     }
-    const open = new Set(vscode.window.terminals.map((t) => norm(t.name)));
-    let last = null;
+    // Marked started when queued, so a sync() while the queue drains does not queue the same entry again.
     for (const e of todo) {
       started.add(norm(e.name));
-      if (open.has(norm(e.name))) {
-        say(`skip ${e.name}: a terminal with that name is open`);
-        continue;
-      }
-      const t = vscode.window.createTerminal(terminalOptions(e, claude, env));
-      mine.add(t);
-      last = t;
-      say(`created ${e.name} args=${e.args.slice(0, -1).join(' ')}`);
+      queue.push({ entry: e, claude });
     }
-    // Panel terminals are created hidden; open the panel so the tabs are visible (keep focus where it is).
-    if (last && typeof last.show === 'function') last.show(true);
+    say(`queued ${todo.map((e) => e.name).join(',')} waiting=${queue.length}`);
+    if (!qTimer) startNext();   // the first one now; otherwise the running chain reaches them
   };
 
   context.subscriptions.push(
@@ -240,4 +263,4 @@ function activate(context) {
 function deactivate() {}
 
 module.exports = { activate, deactivate, nameOk, isLauncherWorkspace, readBlock, validate, resolveClaude,
-  terminalOptions, psCommand };
+  terminalOptions, psCommand, STAGGER_MS };
