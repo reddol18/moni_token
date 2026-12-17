@@ -791,10 +791,15 @@ $env:MONI_TOKEN_HOME="demo\home"; $env:MONI_TOKEN_PROJECTS="demo\projects"; uv r
 ## 개발
 
 ```powershell
+git config core.hooksPath .githooks   # 클론마다 한 번
 uv run pytest
 ```
 
 설계 기록은 `docs/adr/`에 있습니다. 패키지가 LLM 클라이언트를 import하지 않는지 테스트로 검사합니다.
+
+커밋마다 GitHub 이슈를 적습니다. `.githooks/commit-msg`가 `#123`이나 이슈 URL이 없는 메시지를 거부합니다.
+제목이 `Docs:`, `README:`(문서만), `Hotfix:`, `Chore:`(훅·설정·CI 같은 저장소 도구만)로 시작하면 이슈 없이
+통과하고, merge·revert·fixup 커밋도 통과합니다.
 
 ## 언어 추가하기
 

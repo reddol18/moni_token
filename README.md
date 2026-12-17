@@ -829,10 +829,15 @@ The dashboard and map screenshots in this README come from it.
 ## Development
 
 ```powershell
+git config core.hooksPath .githooks   # once per clone
 uv run pytest
 ```
 
 Design notes are in `docs/adr/`. A test checks that the package never imports an LLM client.
+
+Every commit names its GitHub issue: `.githooks/commit-msg` rejects a message without `#123` or the issue URL.
+Subjects starting with `Docs:` or `README:` (documentation only), `Hotfix:` or `Chore:` (repository tooling only:
+hooks, settings, CI) pass without one, as do merge, revert and fixup commits.
 
 ## Adding a language
 
