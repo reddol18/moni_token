@@ -1,0 +1,19 @@
+#!/bin/sh
+# Every commit names its GitHub issue (#123 or the issue URL), so work starts from an issue.
+# Escape hatches, by the subject's prefix: "Docs:" / "README:" (documentation only), "Hotfix:", and "Chore:"
+# (repository tooling only: git hooks, settings, CI; no product code).
+# Merge, revert, fixup and squash commits pass. Enable once per clone: git config core.hooksPath .githooks
+msg_file="$1"
+subject=$(grep -v '^#' "$msg_file" | sed -n '/[^[:space:]]/{p;q;}')
+
+case "$subject" in
+  Docs:*|README:*|Hotfix:*|Chore:*|Merge\ *|Revert\ *|fixup!*|squash!*|amend!*) exit 0 ;;
+esac
+
+if grep -v '^#' "$msg_file" | grep -Eq '(^|[^[:alnum:]_/])#[0-9]+([^[:alnum:]_]|$)|github\.com/[^/[:space:]]+/[^/[:space:]]+/issues/[0-9]+'; then
+  exit 0
+fi
+
+echo "commit-msg: no issue reference. Add (#123) or the issue URL to the message." >&2
+echo "  Documentation only: start the subject with 'Docs:' or 'README:'. Urgent fix: 'Hotfix:'. Repo tooling: 'Chore:'." >&2
+exit 1
