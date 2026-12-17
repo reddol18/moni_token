@@ -23,7 +23,8 @@ input[type=text],select,button{font:inherit;padding:3px 8px;border-radius:6px;bo
 background:var(--surface-1);color:var(--text-primary)}button{cursor:pointer}button.pri{border-color:var(--line);
 background:var(--surface-2);font-weight:600}input.root{width:min(520px,100%)}input.label{width:260px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}td .k{white-space:nowrap}tr.off td{color:var(--muted)}
-#msg{margin-top:8px;min-height:1.5em}#msg.err{color:var(--critical)}#msg.ok{color:var(--good)}
+#msg,#cmsg{margin-top:8px;min-height:1.5em}#msg.err,#cmsg.err{color:var(--critical)}#msg.ok,#cmsg.ok{color:var(--good)}
+#clean table{margin-top:8px}
 ol.help li{margin:4px 0}code{background:var(--surface-2);padding:0 4px;border-radius:4px}
 """
 
@@ -106,6 +107,15 @@ def _history(d: dict, lang: str) -> str:
             f'</th><th></th></tr></thead><tbody>{"".join(rows)}</tbody></table>')
 
 
+def _clean(lang: str) -> str:
+    """Clean-up of workspace files no launch refers to (ADR-0016 addendum, 2026-12-18): a preview button; the list and
+    the confirm button come from the preview POST, and the confirm sends back exactly the names shown."""
+    e = lambda k, **kw: escape(t(k, lang, **kw))
+    return (f'<div class="card" id="cleancard"><h2>{e("p.ln.h_clean")}</h2><p class="k">{e("p.ln.clean_k")}</p>'
+            f'<div class="row"><button type="button" id="cleanprev">{e("p.ln.clean_preview")}</button></div>'
+            f'<div id="clean"></div><div id="cmsg"></div></div>')
+
+
 def _help(d: dict, lang: str) -> str:
     e = lambda k, **kw: escape(t(k, lang, **kw))
     code = (f'<p class="k ok">{e("p.ln.code_ok", path=d["code"][0])}</p>' if d["code"] else
@@ -125,10 +135,24 @@ def _help(d: dict, lang: str) -> str:
 
 
 SCRIPT = r"""<script>
-const $=s=>document.querySelector(s),msg=(s,ok)=>{const m=$('#msg');m.textContent=s;m.className=ok?'ok':'err'};
-async function post(path,body){
+const $=s=>document.querySelector(s),msg=(s,ok,el)=>{const m=$(el||'#msg');m.textContent=s;m.className=ok?'ok':'err'};
+async function post(path,body,el){
  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Moni-Token':TOKEN},body:JSON.stringify(body)});
- const d=await r.json().catch(()=>({}));if(!r.ok){msg(T('p.ln.err.'+(d.error||'x'))+(d.error?'':' ('+r.status+')'),false);return null}return d}
+ const d=await r.json().catch(()=>({}));if(!r.ok){msg(T('p.ln.err.'+(d.error||'x'))+(d.error?'':' ('+r.status+')'),false,el);return null}return d}
+const kb=n=>n>=1024?(n/1024).toFixed(1)+' KB':n+' B';
+$('#cleanprev')&&($('#cleanprev').onclick=async()=>{const box=$('#clean');box.textContent='';msg('',true,'#cmsg');
+ const d=await post('/api/launch/clean/preview',{},'#cmsg');if(!d)return;
+ if(!d.files.length){msg(T('p.ln.clean_none'),true,'#cmsg');return}
+ const tb=document.createElement('table'),hd=tb.createTHead().insertRow();
+ [T('p.ln.clean_h_file'),T('p.ln.clean_h_mtime'),T('p.ln.clean_h_size')].forEach(s=>{const th=document.createElement('th');th.textContent=s;hd.appendChild(th)});
+ const bd=tb.createTBody();d.files.forEach(f=>{const r=bd.insertRow();r.insertCell().textContent=f.name;r.cells[0].className='mono';
+  r.insertCell().textContent=fmtDT(f.mtime_ms);r.insertCell().textContent=kb(f.size);r.cells[2].className='n'});
+ const p=document.createElement('p');p.className='k';p.textContent=T('p.ln.clean_count',{n:d.files.length})+(d.files.length>=d.max?' '+T('p.ln.clean_more',{n:d.max}):'');
+ const w=document.createElement('p');w.className='bad';w.textContent=T('p.ln.clean_warn');
+ const b=document.createElement('button');b.type='button';b.className='pri';b.id='cleango';b.textContent=T('p.ln.clean_go',{n:d.files.length});
+ b.onclick=async()=>{b.disabled=true;const r=await post('/api/launch/clean',{names:d.files.map(f=>f.name)},'#cmsg');b.disabled=false;if(!r)return;
+  box.textContent='';msg(T('p.ln.clean_done',{n:r.deleted})+(r.refused.length?' '+T('p.ln.clean_refused',{n:r.refused.length}):''),!r.refused.length,'#cmsg')};
+ box.append(tb,p,w,b)});
 function picked(){return [...document.querySelectorAll('tr[data-name]')].filter(tr=>tr.querySelector('.pick').checked)
  .map(tr=>({name:tr.dataset.name,mode:tr.querySelector('.mode').value}))}
 const after=d=>{const h=(d.added&&d.added.length?' '+T(d.ext?'p.ln.added_ext':'p.ln.added_hint',{names:d.added.join(', ')}):'')
@@ -158,7 +182,8 @@ def render(d: dict, lang: str = "ko", token: str | None = None) -> str:
              f'aria-label="{e("p.ln.h_root")}"><button type="button" id="saveroot">{e("p.ln.save")}</button></div>'
              f'<p class="k">{e("p.ln.root_k")}</p></div>',
              f'<div class="card"><h2>{e("p.ln.h_projects_pick")}</h2>{_projects(d, lang)}<div id="msg"></div></div>',
-             f'<div class="card"><h2>{e("p.ln.h_history")}</h2>{_history(d, lang)}</div>', _help(d, lang)]
+             f'<div class="card"><h2>{e("p.ln.h_history")}</h2>{_history(d, lang)}</div>', _clean(lang),
+             _help(d, lang)]
     tok = f'<script>window.TOKEN={json.dumps(token or "")};</script>'
     return (head(t("p.title.launch", lang), CSS, lang) + "<body>" + shell_html("launch", "", lang)
             + "<main>" + "".join(parts) + "</main>" + tok + SCRIPT + "</body></html>")

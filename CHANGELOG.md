@@ -39,6 +39,10 @@
   - Recent launches in usage.db (`launches`, kept across schema rebuilds): open, rename, delete, add projects to a
     launch's window (the folder joins at once; its terminal is one click there, since VS Code runs `folderOpen` tasks
     only when a window opens).
+  - Clean up workspace files (2026-12-18, ADR-0016 addendum): deleting an entry keeps its workspace file, so the page
+    has a two-step clean-up — `POST /api/launch/clean/preview` lists `launch-*.code-workspace` files no entry refers to
+    (name, modified time, size; 50 at a time), `POST /api/launch/clean` deletes exactly the names sent back, each
+    re-checked as a still-unreferenced regular file in the workspaces folder (no links/reparse points).
   - `moni-token open launch`.
   - Optional local VS Code extension `moni-token.launcher` (issue https://github.com/reddol18/moni_token/issues/28,
     [ADR-0017](docs/adr/0017-launcher-extension.md)): a real run showed VS Code running only the last of several

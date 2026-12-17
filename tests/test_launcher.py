@@ -506,6 +506,144 @@ def test_missing_vscode_is_a_clear_message(server, root, home, monkeypatch):
     assert "VS Code was not found" in html and runs.calls == []
 
 
+# --- clean-up of workspace files no launch refers to (ADR-0016 addendum, 2026-12-18) -----------------------------------
+
+def _ws(home, name, text="{}") -> Path:
+    d = home / "workspaces"
+    d.mkdir(exist_ok=True)
+    p = d / name
+    p.write_text(text, encoding="utf-8")
+    return p
+
+
+def test_orphans_lists_only_unreferenced_launcher_files(root, home, tmp_path):
+    con = connect(home / "u.db")
+    lid = ln.launch(con, str(root), [{"name": "alpha"}], None, NOW, CODE, Runs())["id"]
+    kept = Path(ln.get(con, lid)["workspace"])
+    a = _ws(home, "launch-20261214-092432.code-workspace")
+    b = _ws(home, "launch-20261214-092432-2.code-workspace", "{\"x\": 1}")
+    os.utime(a, (1_700_000_000, 1_700_000_000))
+    for other in ("mine.code-workspace", "launch-x.code-workspace", "launch-20261214-092432.tmp",
+                  "launch-20261214-092432.code-workspace.bak", "notes.txt"):
+        _ws(home, other)
+    (home / "workspaces" / "launch-20261214-000000.code-workspace").mkdir()   # a folder with the name: not a file
+    got = ln.orphans(con)
+    assert [o["name"] for o in got] == [a.name, b.name]   # oldest first; the referenced file is never listed
+    assert got[0]["mtime_ms"] == 1_700_000_000_000 and got[1]["size"] == b.stat().st_size
+    assert kept.name not in {o["name"] for o in got} and set(got[0]) == {"name", "mtime_ms", "size"}
+    assert ln.orphans(con, limit=1) == got[:1]
+    con.close()
+
+
+def test_orphans_refuse_links(home, tmp_path):
+    con = connect(home / "u.db")
+    target = tmp_path / "elsewhere.code-workspace"
+    target.write_text("{}")
+    (home / "workspaces").mkdir()
+    link = home / "workspaces" / "launch-20261214-111111.code-workspace"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("cannot create a symlink here (Windows without developer mode)")
+    assert ln.orphans(con) == []
+    assert ln.clean(con, [link.name]) == {"deleted": 0, "refused": [link.name]}
+    assert target.is_file() and link.is_symlink()
+    con.close()
+
+
+def test_orphans_refuse_reparse_points(home, monkeypatch):
+    """Runs everywhere: a file whose lstat carries FILE_ATTRIBUTE_REPARSE_POINT (what a Windows symlink or other
+    reparse point has) is neither listed nor deleted."""
+    con = connect(home / "u.db")
+    p = _ws(home, "launch-20261214-111111.code-workspace")
+    real = os.lstat
+
+    class St:
+        def __init__(self, st):
+            self._st = st
+
+        def __getattr__(self, k):
+            return 0x400 if k == "st_file_attributes" else getattr(self._st, k)
+
+    monkeypatch.setattr(ln.os, "lstat", lambda q, *a, **k: St(real(q, *a, **k)) if Path(q).name == p.name
+                        else real(q, *a, **k))
+    assert ln.orphans(con) == []
+    assert ln.clean(con, [p.name])["deleted"] == 0 and p.is_file()
+    monkeypatch.setattr(ln.os, "lstat", real)
+    assert [o["name"] for o in ln.orphans(con)] == [p.name]
+    con.close()
+
+
+def test_orphans_through_a_junctioned_workspaces_folder(home, tmp_path):
+    """The folder itself may be a junction (as open_workspace allows); files are checked against the resolved one."""
+    real = tmp_path / "realws"
+    real.mkdir()
+    (real / "launch-20261214-111111.code-workspace").write_text("{}")
+    if not _junction(home / "workspaces", real):
+        pytest.skip("cannot create a junction here")
+    con = connect(home / "u.db")
+    assert [o["name"] for o in ln.orphans(con)] == ["launch-20261214-111111.code-workspace"]
+    con.close()
+
+
+def test_clean_deletes_only_names_that_are_still_orphans(root, home, tmp_path):
+    con = connect(home / "u.db")
+    a = _ws(home, "launch-20261214-092432.code-workspace")
+    b = _ws(home, "launch-20261214-105934.code-workspace")
+    c = _ws(home, "launch-20261214-152259.code-workspace")
+    other = _ws(home, "mine.code-workspace")
+    outside = tmp_path / "launch-20261214-162833.code-workspace"
+    outside.write_text("{}")
+    assert {o["name"] for o in ln.orphans(con)} == {a.name, b.name, c.name}
+    # after the preview, b became referenced (e.g. another tab re-created an entry for it)
+    con.execute("INSERT INTO launches (name, label, root, projects_json, workspace, created_ms, last_ms) "
+                "VALUES (?, 'x', ?, '[]', ?, ?, ?)", (b.stem, str(root), str(b), NOW, NOW))
+    con.commit()
+    names = [a.name, b.name, "mine.code-workspace", "../" + outside.name, "..\\" + outside.name, outside.name,
+             "C:/" + outside.name, "launch-20261214-184309.code-workspace"]
+    res = ln.clean(con, names)
+    assert res["deleted"] == 1 and set(res["refused"]) == set(names) - {a.name}
+    assert not a.exists() and b.is_file() and c.is_file() and other.is_file() and outside.is_file()
+    for bad in ([], "x", [1], [a.name, a.name], ["x" * 101], [f"n{i}" for i in range(ln.MAX_CLEAN + 1)]):
+        with pytest.raises(ln.LaunchError) as e:
+            ln.clean(con, bad)
+        assert e.value.code == "fields"
+    assert c.is_file()
+    con.close()
+
+
+def test_clean_with_no_workspaces_folder(home):
+    con = connect(home / "u.db")
+    assert ln.orphans(con) == []
+    assert ln.clean(con, ["launch-20261214-092432.code-workspace"]) == {
+        "deleted": 0, "refused": ["launch-20261214-092432.code-workspace"]}
+    con.close()
+
+
+def test_clean_endpoints(server, root, home):
+    req, post, runs = server
+    s, html = req("GET", "/launch?lang=en")
+    assert s == 200 and 'id="cleanprev"' in html and "Clean up workspace files" in html
+    assert "/api/launch/clean/preview" in html and "/api/launch/clean'" in html
+    s, html = req("GET", "/launch?lang=ko")
+    assert "작업 영역 파일 정리" in html and "먼저 닫으세요" in html   # the open-window note (shown with the list)
+    a = _ws(home, "launch-20261214-092432.code-workspace")
+    # refused without the token, with a wrong one, from another origin, with unknown fields
+    for path, body in (("/api/launch/clean/preview", {}), ("/api/launch/clean", {"names": [a.name]})):
+        assert post(path, body, token="")[0] == 403
+        assert post(path, body, token="wrong")[0] == 403
+        assert post(path, body, origin="http://evil.example")[0] == 403
+    assert post("/api/launch/clean/preview", {"x": 1})[0] == 400
+    assert post("/api/launch/clean", {"names": [a.name], "all": True})[0] == 400
+    assert post("/api/launch/clean", {"names": "*"}) == (400, {"error": "fields"})
+    assert a.is_file()
+    s, d = post("/api/launch/clean/preview", {})
+    assert s == 200 and [f["name"] for f in d["files"]] == [a.name] and d["max"] == ln.MAX_CLEAN and a.is_file()
+    s, d = post("/api/launch/clean", {"names": [a.name, "../u.db"]})
+    assert s == 200 and d == {"deleted": 1, "refused": ["../u.db"]} and not a.exists()
+    assert (home / "u.db").is_file() and runs.calls == []
+
+
 def test_page_renders_without_root_or_db():
     html = launchpage.render(launchpage.build("", None, NOW, code=[]), "ko", "tok")
     assert "먼저 루트 폴더를 정하세요." in html and "VS Code를 찾지 못했습니다" in html

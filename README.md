@@ -754,6 +754,8 @@ terminal per project, each either a new session or `claude -c` (continue the las
   `folderOpen` tasks only when a window opens, so in a window that is already open start it yourself with one click:
   `Ctrl+Shift+P` → `Tasks: Run Task` → `<name>`, or the terminal `+` menu → `<name>`. A window that was
   closed opens with every terminal. Re-open on a window that is still open only focuses it; nothing starts again.
+  **Clean up workspace files** lists the `launch-*.code-workspace` files no entry refers to any more and deletes them
+  only after you confirm (close any window that still uses them first).
 - VS Code also runs the tasks when it restores the window after a restart; `claude -c` then continues where you were.
 - **Optional VS Code extension** (issue https://github.com/reddol18/moni_token/issues/28,
   [ADR-0017](docs/adr/0017-launcher-extension.md)): VS Code runs only one automatic task per workspace file well, and

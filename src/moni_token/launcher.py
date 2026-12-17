@@ -14,7 +14,9 @@ The map server's /launch page calls this. What it does, and nothing more:
   from the log files' mtimes only), so two processes never share one session;
 - starts the VS Code CLI on that file: a fixed executable (Code.exe + its cli.js, the same pair `code.cmd` runs),
   the arguments as a list, never through a shell, no other command;
-- keeps the recent launches in usage.db (`launches`).
+- keeps the recent launches in usage.db (`launches`);
+- on an explicit two-step request from the page, deletes its own workspace files that no launch refers to any more
+  (orphans / clean: preview, then confirm with the names shown; each one re-checked).
 
 Every project folder must resolve to an immediate child of the root: no `..`, no other absolute path, no UNC path, no
 symlink or junction. No LLM, no network, Claude Code's logs are not touched.
@@ -23,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -494,10 +497,94 @@ def rename(con, launch_id, label) -> None:
 
 
 def delete(con, launch_id) -> None:
-    """Only the entry; the workspace file stays (a window may still have it open)."""
+    """Only the entry; the workspace file stays (a window may still have it open). Clean-up of such files is a
+    separate, explicit two-step action: orphans() then clean()."""
     get(con, launch_id)
     con.execute("DELETE FROM launches WHERE id = ?", (launch_id,))
     con.commit()
+
+
+# --- workspace files no launch refers to (ADR-0016 addendum, 2026-12-18) ------------------------------------------------
+
+# Exactly the names new_workspace_name makes: launch-YYYYmmdd-HHMMSS, maybe -<n>.
+ORPHAN_RX = re.compile(r"launch-\d{8}-\d{6}(?:-\d{1,4})?\.code-workspace")
+MAX_CLEAN = 50   # files per preview / confirm (keeps the confirm body far below the server's 4096 bytes)
+_REPARSE = 0x400   # FILE_ATTRIBUTE_REPARSE_POINT (symlinks, junctions, other reparse points)
+
+
+def _referenced(con) -> set[str]:
+    """File names (casefolded on Windows) that a launch row points to: its `name` and its stored workspace path's
+    file name. Both, so a row whose two values ever differ keeps either file."""
+    key = (lambda s: s.casefold()) if WIN else (lambda s: s)
+    out = set()
+    for name, ws in con.execute("SELECT name, workspace FROM launches"):
+        if name:
+            out.add(key(f"{name}.code-workspace"))
+        if ws:
+            out.add(key(Path(str(ws).replace("\\", "/")).name))
+    return out
+
+
+def _plain_file(path: Path, wdir: Path) -> os.stat_result | None:
+    """The lstat of `path` if it is a regular file directly in `wdir` (already resolved), not a link, junction or
+    other reparse point; else None."""
+    try:
+        st = os.lstat(path)
+        if not os.path.isfile(path) or path.is_symlink() or getattr(st, "st_file_attributes", 0) & _REPARSE:
+            return None
+        r = path.resolve(strict=True)
+    except OSError:
+        return None
+    if _norm(r.parent) != _norm(wdir) or _norm(r.name) != _norm(path.name):
+        return None
+    return st if stat.S_ISREG(st.st_mode) else None
+
+
+def orphans(con, limit: int = MAX_CLEAN) -> list[dict]:
+    """Launcher workspace files no row in `launches` refers to, oldest first, at most `limit`:
+    [{"name", "mtime_ms", "size"}]. Only names of our own pattern, only regular files in workspaces_dir()."""
+    d = workspaces_dir()
+    try:
+        wdir = d.resolve(strict=True)
+        entries = list(os.scandir(wdir))
+    except OSError:
+        return []
+    ref = _referenced(con)
+    out = []
+    for e in entries:
+        if not ORPHAN_RX.fullmatch(e.name) or (e.name.casefold() if WIN else e.name) in ref:
+            continue
+        st = _plain_file(wdir / e.name, wdir)
+        if st is None:
+            continue
+        out.append(dict(name=e.name, mtime_ms=int(st.st_mtime * 1000), size=st.st_size))
+    out.sort(key=lambda o: (o["mtime_ms"], o["name"]))
+    return out[:limit]
+
+
+def clean(con, names) -> dict:
+    """Delete exactly the named files, each only if it is still an orphan right now (re-scanned here, not trusted
+    from the preview). Returns {"deleted": n, "refused": [names not deleted]}. Never touches a file a row refers to."""
+    if (not isinstance(names, list) or not 1 <= len(names) <= MAX_CLEAN
+            or not all(isinstance(n, str) and 0 < len(n) <= 100 for n in names) or len(set(names)) != len(names)):
+        raise LaunchError("fields")
+    current = {o["name"] for o in orphans(con, limit=10 ** 6)}
+    try:
+        wdir = workspaces_dir().resolve(strict=True)
+    except OSError:
+        wdir = None
+    deleted, refused = 0, []
+    for n in names:
+        p = wdir / n if wdir is not None and n in current and ORPHAN_RX.fullmatch(n) else None
+        if p is None or _plain_file(p, wdir) is None:
+            refused.append(n)
+            continue
+        try:
+            p.unlink()
+            deleted += 1
+        except OSError:
+            refused.append(n)
+    return dict(deleted=deleted, refused=refused)
 
 
 # --- the page's actions -----------------------------------------------------------------------------------------------

@@ -28,11 +28,12 @@ RECORD_S = 20
 MAX_BODY = 4096
 POST_PATHS = ("/api/cloud/check", "/api/cloud/settings", "/api/gh/check", "/api/gh/settings", "/api/prompts/delete",
               "/api/launch/root", "/api/launch/open", "/api/launch/reopen", "/api/launch/add", "/api/launch/rename",
-              "/api/launch/delete")
+              "/api/launch/delete", "/api/launch/clean/preview", "/api/launch/clean")
 # issue #25 (ADR-0016): exactly these keys per launcher action; anything else is refused before any work
 LAUNCH_FIELDS = {"/api/launch/root": ({"root"}, set()), "/api/launch/open": ({"projects"}, {"label"}),
                  "/api/launch/reopen": ({"id"}, set()), "/api/launch/add": ({"id", "projects"}, set()),
-                 "/api/launch/rename": ({"id", "label"}, set()), "/api/launch/delete": ({"id"}, set())}
+                 "/api/launch/rename": ({"id", "label"}, set()), "/api/launch/delete": ({"id"}, set()),
+                 "/api/launch/clean/preview": (set(), set()), "/api/launch/clean": ({"names"}, set())}
 
 
 def page(lang: str = "ko") -> str:
@@ -207,6 +208,10 @@ def make_handler(db: Path, projects: Path, lang: str | None = None):
                 elif path == "/api/launch/rename":
                     ln.rename(con, body["id"], body["label"])
                     res = dict(id=body["id"])
+                elif path == "/api/launch/clean/preview":   # ADR-0016 addendum 2026-12-18: list only, deletes nothing
+                    res = dict(files=ln.orphans(con), max=ln.MAX_CLEAN)
+                elif path == "/api/launch/clean":   # deletes only the names sent that are still orphans now
+                    res = ln.clean(con, body["names"])
                 else:
                     ln.delete(con, body["id"])
                     res = dict(id=body["id"])

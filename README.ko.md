@@ -721,7 +721,8 @@ moni-token open prompts
   바로 들어가지만(VS Code가 작업 영역 파일을 다시 읽음), VS Code는 `folderOpen` 작업을 창이 열릴 때만 실행하므로
   이미 열린 창에서는 한 번 클릭으로 직접 시작하세요: `Ctrl+Shift+P` → `Tasks: Run Task` → `<이름>`, 또는 터미널
   `+` 메뉴 → `<이름>`. 닫혀 있던 창이면 모든 터미널과 함께 열립니다. 아직 열려 있는 창을 다시 열기하면 그 창으로
-  이동만 하고 아무것도 다시 시작하지 않습니다.
+  이동만 하고 아무것도 다시 시작하지 않습니다. **작업 영역 파일 정리**는 어느 항목도 가리키지 않는
+  `launch-*.code-workspace` 파일을 보여 주고, 확인을 눌러야 지웁니다(그 파일을 쓰는 창이 열려 있으면 먼저 닫으세요).
 - VS Code가 재시작 후 창을 복원할 때도 작업이 실행됩니다. `claude -c`면 하던 곳에서 이어집니다.
 - **선택: VS Code 확장** (이슈 https://github.com/reddol18/moni_token/issues/28,
   [ADR-0017](docs/adr/0017-launcher-extension.md)): VS Code는 작업 영역 파일의 자동 작업을 하나만 제대로 돌리고, 이미
